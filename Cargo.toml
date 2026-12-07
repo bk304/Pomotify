@@ -1,0 +1,12 @@
+[package]
+name = "pomotify"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+crossterm = "0.29.0"
+env_logger = "0.11.12"
+ratatui = "0.30.2"
+rspotify = { version = "0.16.1", features = ["cli", "env-file"] }
+tokio = { version = "1.54.1", features = ["full"] }
+trata = "0.1.0"
