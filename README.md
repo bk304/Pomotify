@@ -21,7 +21,14 @@ URI retornado pela autenticação através da entrada padrão.
 - `p`: iniciar, pausar ou retomar o timer.
 - `s`: pular para a próxima fase.
 - `r`: reiniciar o timer.
-- `d`: atualizar a lista de dispositivos Spotify.
-- `l`: atualizar as playlists.
-- `Esc`: fechar o popup de erro.
-- `q`: sair.
+- `d`: abrir o seletor de dispositivos; a seleção define o dispositivo padrão
+  usado pelas operações de playback.
+- `l`: escolher uma fase (Trabalho, Pausa Curta ou Pausa Longa) e associar uma
+  playlist àquela fase.
+- Nos seletores: `↑`/`↓` ou `k`/`j` navegam, `Enter` confirma, `Esc` volta e
+  `r` atualiza os dados do Spotify.
+- A primeira opção do seletor de playlists é `Nenhuma playlist`, que remove a
+  associação daquela fase.
+- A mesma playlist pode ser associada a quantas fases forem necessárias.
+- `Esc`: fechar o popup de erro quando nenhum seletor estiver aberto.
+- `q`  ou `Ctrl+C`: sair.

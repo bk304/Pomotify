@@ -1,3 +1,5 @@
+use trata::trata;
+
 mod core;
 mod events;
 mod tui;
@@ -14,7 +16,7 @@ async fn main() -> io::Result<()> {
     // Mantém os tempos curtos do main.rs original para facilitar os testes.
     // Altere para 25/5/15 quando quiser usar a configuração Pomodoro usual.
     let config = CoreConfig {
-        timer: trata::trata::Config {
+        timer: trata::Config {
             work_length_minutes: 1,
             short_break_length_minutes: 1,
             long_break_length_minutes: 1,
@@ -27,13 +29,17 @@ async fn main() -> io::Result<()> {
 
     // A autenticação do Spotify ocorre antes de a TUI assumir o terminal,
     // pois o fluxo PKCE do rspotify lê o redirect URI da entrada padrão.
-    let core = Core::start(config)
-        .await
-        .map_err(|error| io::Error::other(error))?;
+    let core = Core::start(config).await.map_err(io::Error::other)?;
 
     core.send(CoreCommand::StartTimer)
         .await
         .map_err(|error| io::Error::new(io::ErrorKind::BrokenPipe, error))?;
 
-    tui::run(core).await
+    let result = tui::run(core.clone()).await;
+
+    // O ciclo de vida do core pertence à aplicação, não à interface.
+    // Também executa quando a TUI retorna por erro de I/O.
+    core.shutdown().await;
+
+    result
 }

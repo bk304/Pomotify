@@ -1,37 +1,48 @@
 use std::time::Duration;
 
 use rspotify::{
+    AuthCodePkceSpotify, Credentials, OAuth,
     model::{PlayContextId, PlayableItem, PlaylistId},
     prelude::*,
-    scopes, AuthCodePkceSpotify, Credentials, OAuth,
+    scopes,
 };
-use tokio::sync::{mpsc, mpsc::UnboundedSender};
+use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::{mpsc, oneshot};
 
-use crate::events::{
-    CoreOperation, DeviceInfo, NowPlaying, PlaylistInfo,
-};
+use crate::events::{CoreOperation, DeviceInfo, NowPlaying, PlaylistInfo};
 
 use super::CoreUpdate;
 
 pub(super) enum Command {
-    PausePlayback { device_id: Option<String> },
-    ResumePlayback { device_id: Option<String> },
+    PausePlayback {
+        device_id: Option<String>,
+    },
+    ResumePlayback {
+        device_id: Option<String>,
+    },
     PlayPlaylist {
         uri: String,
         device_id: Option<String>,
     },
     RefreshDevices,
     RefreshPlaylists,
-    SetDefaultDevice { id: String },
+    SetDefaultDevice {
+        id: String,
+    },
+    Shutdown {
+        reply: oneshot::Sender<()>,
+    },
 }
 
 pub(super) struct SpotifyService {
     client: AuthCodePkceSpotify,
     default_device_id: Option<String>,
+    current_context_uri: Option<String>,
+    is_playing: bool,
 }
 
 impl SpotifyService {
-    pub(super) async fn connect() -> Result<Self, String> {
+    pub(super) async fn connect(default_device_id: Option<String>) -> Result<Self, String> {
         let credentials = Credentials::from_env()
             .ok_or_else(|| "RSPOTIFY_CLIENT_ID não foi definido no ambiente".to_string())?;
 
@@ -60,7 +71,9 @@ impl SpotifyService {
 
         Ok(Self {
             client,
-            default_device_id: None,
+            default_device_id,
+            current_context_uri: None,
+            is_playing: false,
         })
     }
 
@@ -74,6 +87,7 @@ impl SpotifyService {
         self.refresh_devices(&update_tx).await;
         self.refresh_playlists(&update_tx).await;
         self.refresh_now_playing(&update_tx).await;
+        let _ = update_tx.send(CoreUpdate::InitialLoadComplete);
 
         let mut poll = tokio::time::interval(poll_interval.max(Duration::from_millis(250)));
         poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -86,7 +100,9 @@ impl SpotifyService {
                     let Some(command) = command else {
                         break;
                     };
-                    self.handle_command(command, &update_tx).await;
+                    if self.handle_command(command, &update_tx).await {
+                        break;
+                    }
                 }
                 _ = poll.tick() => {
                     self.refresh_now_playing(&update_tx).await;
@@ -99,18 +115,24 @@ impl SpotifyService {
         &mut self,
         command: Command,
         update_tx: &UnboundedSender<CoreUpdate>,
-    ) {
+    ) -> bool {
         match command {
             Command::PausePlayback { device_id } => {
                 let target = device_id.or_else(|| self.default_device_id.clone());
-                if let Err(error) = self.client.pause_playback(target.as_deref()).await {
-                    publish_error(update_tx, CoreOperation::SpotifyPlayback, error.to_string());
+                match self.client.pause_playback(target.as_deref()).await {
+                    Ok(()) => self.is_playing = false,
+                    Err(error) => {
+                        publish_error(update_tx, CoreOperation::SpotifyPlayback, error.to_string())
+                    }
                 }
             }
             Command::ResumePlayback { device_id } => {
                 let target = device_id.or_else(|| self.default_device_id.clone());
-                if let Err(error) = self.client.resume_playback(target.as_deref(), None).await {
-                    publish_error(update_tx, CoreOperation::SpotifyPlayback, error.to_string());
+                match self.client.resume_playback(target.as_deref(), None).await {
+                    Ok(()) => self.is_playing = true,
+                    Err(error) => {
+                        publish_error(update_tx, CoreOperation::SpotifyPlayback, error.to_string())
+                    }
                 }
             }
             Command::PlayPlaylist { uri, device_id } => {
@@ -122,19 +144,55 @@ impl SpotifyService {
                             CoreOperation::SpotifyPlayback,
                             format!("URI/ID de playlist inválido '{uri}': {error}"),
                         );
-                        return;
+                        return false;
                     }
                 };
+
+                // Atualiza a informação antes da comparação. O polling normal
+                // acontece a cada poucos segundos e poderia estar defasado se
+                // o usuário tivesse trocado de música em outro cliente.
+                self.refresh_now_playing(update_tx).await;
+
+                // Canonicaliza a URI antes da comparação: a mesma playlist pode
+                // chegar como URI Spotify ou como ID simples.
+                let canonical_uri = playlist_id.uri();
+
+                if self.current_context_uri.as_deref() == Some(canonical_uri.as_str()) {
+                    if self.is_playing {
+                        // A playlist solicitada já está tocando. Não envie
+                        // start_context_playback, pois isso reiniciaria a faixa.
+                        return false;
+                    }
+
+                    // A playlist é a mesma, mas está pausada. Retoma de onde
+                    // parou em vez de iniciar o contexto do começo.
+                    let target = device_id.or_else(|| self.default_device_id.clone());
+                    match self.client.resume_playback(target.as_deref(), None).await {
+                        Ok(()) => self.is_playing = true,
+                        Err(error) => publish_error(
+                            update_tx,
+                            CoreOperation::SpotifyPlayback,
+                            error.to_string(),
+                        ),
+                    }
+                    return false;
+                }
 
                 let context_id = PlayContextId::from(playlist_id);
                 let target = device_id.or_else(|| self.default_device_id.clone());
 
-                if let Err(error) = self
+                match self
                     .client
                     .start_context_playback(context_id, target.as_deref(), None, None)
                     .await
                 {
-                    publish_error(update_tx, CoreOperation::SpotifyPlayback, error.to_string());
+                    Ok(()) => {
+                        self.current_context_uri = Some(canonical_uri);
+                        self.is_playing = true;
+                    }
+                    Err(error) => {
+                        publish_error(update_tx, CoreOperation::SpotifyPlayback, error.to_string())
+                    }
                 }
             }
             Command::RefreshDevices => self.refresh_devices(update_tx).await,
@@ -143,10 +201,24 @@ impl SpotifyService {
                 self.default_device_id = Some(id.clone());
                 let _ = update_tx.send(CoreUpdate::DefaultDevice(Some(id)));
             }
+            Command::Shutdown { reply } => {
+                // Usa o dispositivo ativo do Spotify, não necessariamente o
+                // dispositivo padrão salvo pelo aplicativo. O erro é ignorado:
+                // ao encerrar, não há mais interface para exibir esse aviso e
+                // pode simplesmente não existir um player ativo.
+                let _ = self.client.pause_playback(None).await;
+                self.is_playing = false;
+                let _ = reply.send(());
+                return true;
+            }
         }
+
+        false
     }
 
     async fn refresh_devices(&mut self, update_tx: &UnboundedSender<CoreUpdate>) {
+        let _ = update_tx.send(CoreUpdate::DevicesLoading(true));
+
         match self.client.device().await {
             Ok(devices) => {
                 let devices: Vec<DeviceInfo> = devices
@@ -162,12 +234,23 @@ impl SpotifyService {
                     })
                     .collect();
 
-                if self.default_device_id.is_none() {
+                // O dispositivo salvo pode ter sido removido ou estar
+                // indisponível nesta execução. Nesse caso, prefere o ativo e,
+                // na ausência dele, o primeiro dispositivo retornado.
+                let saved_device_is_available = self
+                    .default_device_id
+                    .as_ref()
+                    .is_some_and(|id| devices.iter().any(|device| &device.id == id));
+
+                if !saved_device_is_available {
                     self.default_device_id = devices
                         .iter()
                         .find(|device| device.is_active)
+                        .or_else(|| devices.first())
                         .map(|device| device.id.clone());
-                    let _ = update_tx.send(CoreUpdate::DefaultDevice(self.default_device_id.clone()));
+
+                    let _ =
+                        update_tx.send(CoreUpdate::DefaultDevice(self.default_device_id.clone()));
                 }
 
                 let _ = update_tx.send(CoreUpdate::Devices(devices));
@@ -176,9 +259,12 @@ impl SpotifyService {
                 publish_error(update_tx, CoreOperation::SpotifyDevices, error.to_string());
             }
         }
+
+        let _ = update_tx.send(CoreUpdate::DevicesLoading(false));
     }
 
     async fn refresh_playlists(&self, update_tx: &UnboundedSender<CoreUpdate>) {
+        let _ = update_tx.send(CoreUpdate::PlaylistsLoading(true));
         let mut playlists = Vec::new();
         let mut offset = 0_u32;
 
@@ -190,7 +276,12 @@ impl SpotifyService {
             {
                 Ok(page) => page,
                 Err(error) => {
-                    publish_error(update_tx, CoreOperation::SpotifyPlaylists, error.to_string());
+                    publish_error(
+                        update_tx,
+                        CoreOperation::SpotifyPlaylists,
+                        error.to_string(),
+                    );
+                    let _ = update_tx.send(CoreUpdate::PlaylistsLoading(false));
                     return;
                 }
             };
@@ -200,7 +291,7 @@ impl SpotifyService {
                 uri: playlist.id.uri(),
                 name: playlist.name,
                 owner: playlist.owner.display_name,
-                track_count: Some(playlist.items.total as u32),
+                track_count: Some(playlist.items.total),
             }));
 
             offset = offset.saturating_add(received);
@@ -210,11 +301,17 @@ impl SpotifyService {
         }
 
         let _ = update_tx.send(CoreUpdate::Playlists(playlists));
+        let _ = update_tx.send(CoreUpdate::PlaylistsLoading(false));
     }
 
-    async fn refresh_now_playing(&self, update_tx: &UnboundedSender<CoreUpdate>) {
+    async fn refresh_now_playing(&mut self, update_tx: &UnboundedSender<CoreUpdate>) {
         match self.client.current_playback(None, None::<Vec<_>>).await {
             Ok(context) => {
+                self.current_context_uri = context.as_ref().and_then(|playback| {
+                    playback.context.as_ref().map(|context| context.uri.clone())
+                });
+                self.is_playing = context.as_ref().is_some_and(|playback| playback.is_playing);
+
                 let now_playing = context.and_then(map_now_playing);
                 let _ = update_tx.send(CoreUpdate::NowPlaying(now_playing));
             }
@@ -235,13 +332,15 @@ fn map_now_playing(context: rspotify::model::CurrentPlaybackContext) -> Option<N
     match context.item? {
         PlayableItem::Track(track) => Some(NowPlaying {
             title: track.name,
-            artists: track.artists.into_iter().map(|artist| artist.name).collect(),
+            artists: track
+                .artists
+                .into_iter()
+                .map(|artist| artist.name)
+                .collect(),
             album: Some(track.album.name),
             image_url: track.album.images.first().map(|image| image.url.clone()),
             progress,
-            duration: Duration::from_millis(
-                track.duration.num_milliseconds().max(0) as u64,
-            ),
+            duration: Duration::from_millis(track.duration.num_milliseconds().max(0) as u64),
             is_playing,
         }),
         PlayableItem::Episode(episode) => Some(NowPlaying {
@@ -250,9 +349,7 @@ fn map_now_playing(context: rspotify::model::CurrentPlaybackContext) -> Option<N
             album: None,
             image_url: None,
             progress,
-            duration: Duration::from_millis(
-                episode.duration.num_milliseconds().max(0) as u64,
-            ),
+            duration: Duration::from_millis(episode.duration.num_milliseconds().max(0) as u64),
             is_playing,
         }),
         PlayableItem::Unknown(value) => {

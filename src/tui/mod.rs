@@ -3,24 +3,32 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crossterm::event::{self, Event, KeyCode, KeyEventKind};
+use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::{
+    Frame,
     layout::{Alignment, Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, Paragraph},
-    Frame,
+    widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph},
 };
 use tokio::sync::broadcast;
 
 use crate::{
     core::CoreHandle,
-    events::{CoreCommand, CoreEvent, CoreState, TimerStatus},
+    events::{CoreCommand, CoreEvent, CoreState, Phase, PlaylistInfo, TimerStatus},
 };
+
+#[derive(Clone)]
+enum Overlay {
+    DevicePicker { selected: usize },
+    PlaylistPhasePicker { selected: usize },
+    PlaylistPicker { phase: Phase, selected: usize },
+}
 
 #[derive(Default)]
 struct UiState {
     core: CoreState,
+    overlay: Option<Overlay>,
     notification: Option<(String, Instant)>,
     error_popup: Option<String>,
 }
@@ -33,10 +41,7 @@ pub async fn run(core: CoreHandle) -> io::Result<()> {
     result
 }
 
-async fn run_loop(
-    terminal: &mut ratatui::DefaultTerminal,
-    core: CoreHandle,
-) -> io::Result<()> {
+async fn run_loop(terminal: &mut ratatui::DefaultTerminal, core: CoreHandle) -> io::Result<()> {
     let mut state_rx = core.subscribe_state();
     let mut event_rx = core.subscribe_events();
     let mut ui = UiState {
@@ -54,6 +59,7 @@ async fn run_loop(
                     break;
                 }
                 ui.core = state_rx.borrow_and_update().clone();
+                normalize_overlay_selection(&mut ui);
             }
 
             event = event_rx.recv() => {
@@ -64,8 +70,8 @@ async fn run_loop(
                             format!("A TUI perdeu {skipped} eventos intermediários"),
                             Instant::now(),
                         ));
-                        // O estado atual permanece disponível no watch.
                         ui.core = core.state();
+                        normalize_overlay_selection(&mut ui);
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
@@ -94,8 +100,18 @@ fn handle_terminal_events(core: &CoreHandle, ui: &mut UiState) -> io::Result<boo
             continue;
         }
 
+        if matches!(key.code, KeyCode::Char('q') | KeyCode::Char('Q'))
+            || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
+        {
+            return Ok(true);
+        }
+
+        if ui.overlay.is_some() {
+            handle_overlay_key(core, ui, key.code);
+            continue;
+        }
+
         match key.code {
-            KeyCode::Char('q') | KeyCode::Char('Q') => return Ok(true),
             KeyCode::Esc => ui.error_popup = None,
             KeyCode::Char('p') | KeyCode::Char('P') => {
                 let command = match ui.core.timer.status {
@@ -111,17 +127,220 @@ fn handle_terminal_events(core: &CoreHandle, ui: &mut UiState) -> io::Result<boo
             KeyCode::Char('r') | KeyCode::Char('R') => {
                 send_command(core, CoreCommand::ResetTimer, ui);
             }
-            KeyCode::Char('d') | KeyCode::Char('D') => {
-                send_command(core, CoreCommand::RefreshDevices, ui);
-            }
-            KeyCode::Char('l') | KeyCode::Char('L') => {
-                send_command(core, CoreCommand::RefreshPlaylists, ui);
-            }
+            KeyCode::Char('d') | KeyCode::Char('D') => open_device_picker(core, ui),
+            KeyCode::Char('l') | KeyCode::Char('L') => open_playlist_phase_picker(core, ui),
             _ => {}
         }
     }
 
     Ok(false)
+}
+
+fn handle_overlay_key(core: &CoreHandle, ui: &mut UiState, key: KeyCode) {
+    match key {
+        KeyCode::Esc => {
+            ui.overlay = None;
+            return;
+        }
+        KeyCode::Char('r') | KeyCode::Char('R') => {
+            let command = match ui.overlay.as_ref() {
+                Some(Overlay::DevicePicker { .. }) => Some(CoreCommand::RefreshDevices),
+                Some(Overlay::PlaylistPhasePicker { .. })
+                | Some(Overlay::PlaylistPicker { .. }) => Some(CoreCommand::RefreshPlaylists),
+                None => None,
+            };
+            if let Some(command) = command {
+                send_command(core, command, ui);
+            }
+            return;
+        }
+        KeyCode::Enter => {
+            confirm_overlay(core, ui);
+            return;
+        }
+        _ => {}
+    }
+
+    let Some(overlay) = ui.overlay.as_mut() else {
+        return;
+    };
+
+    let (selected, item_count) = match overlay {
+        Overlay::DevicePicker { selected } => (
+            *selected,
+            if ui.core.devices.is_empty() && ui.core.devices_loading {
+                0
+            } else {
+                ui.core.devices.len()
+            },
+        ),
+        Overlay::PlaylistPhasePicker { selected } => (*selected, 3),
+        Overlay::PlaylistPicker { selected, .. } => (
+            *selected,
+            if ui.core.playlists.is_empty() && ui.core.playlists_loading {
+                0
+            } else {
+                ui.core.playlists.len() + 1
+            },
+        ),
+    };
+
+    if item_count == 0 {
+        return;
+    }
+
+    let next = match key {
+        KeyCode::Down | KeyCode::Char('j') => (selected + 1) % item_count,
+        KeyCode::Up | KeyCode::Char('k') => {
+            if selected == 0 {
+                item_count - 1
+            } else {
+                selected - 1
+            }
+        }
+        _ => return,
+    };
+
+    match overlay {
+        Overlay::DevicePicker { selected }
+        | Overlay::PlaylistPhasePicker { selected }
+        | Overlay::PlaylistPicker { selected, .. } => *selected = next,
+    }
+}
+
+fn open_device_picker(core: &CoreHandle, ui: &mut UiState) {
+    send_command(core, CoreCommand::RefreshDevices, ui);
+    let selected = ui
+        .core
+        .devices
+        .iter()
+        .position(|device| Some(device.id.as_str()) == ui.core.default_device_id.as_deref())
+        .unwrap_or(0);
+    ui.overlay = Some(Overlay::DevicePicker { selected });
+}
+
+fn open_playlist_phase_picker(core: &CoreHandle, ui: &mut UiState) {
+    send_command(core, CoreCommand::RefreshPlaylists, ui);
+    ui.overlay = Some(Overlay::PlaylistPhasePicker { selected: 0 });
+}
+
+fn confirm_overlay(core: &CoreHandle, ui: &mut UiState) {
+    match ui.overlay.clone() {
+        Some(Overlay::DevicePicker { selected }) => {
+            let device = ui
+                .core
+                .devices
+                .get(selected)
+                .map(|device| (device.id.clone(), device.name.clone()));
+
+            if let Some((id, name)) = device {
+                send_command(core, CoreCommand::SetDefaultDevice { id }, ui);
+                ui.notification =
+                    Some((format!("Dispositivo selecionado: {name}"), Instant::now()));
+                ui.overlay = None;
+            }
+        }
+        Some(Overlay::PlaylistPhasePicker { selected }) => {
+            let phase = phase_from_index(selected);
+            let selected_playlist = ui
+                .core
+                .phase_playlists
+                .get(phase)
+                .and_then(|uri| {
+                    ui.core
+                        .playlists
+                        .iter()
+                        .position(|playlist| playlist.uri == uri)
+                })
+                .map(|index| index + 1)
+                .unwrap_or(0);
+
+            send_command(core, CoreCommand::RefreshPlaylists, ui);
+            ui.overlay = Some(Overlay::PlaylistPicker {
+                phase,
+                selected: selected_playlist,
+            });
+        }
+        Some(Overlay::PlaylistPicker { phase, selected }) => {
+            if ui.core.playlists.is_empty() && ui.core.playlists_loading {
+                return;
+            }
+
+            let playlist_uri = if selected == 0 {
+                None
+            } else {
+                ui.core
+                    .playlists
+                    .get(selected - 1)
+                    .map(|playlist| playlist.uri.clone())
+            };
+
+            if selected == 0 || playlist_uri.is_some() {
+                let playlist_name = playlist_uri.as_deref().and_then(|uri| {
+                    ui.core
+                        .playlists
+                        .iter()
+                        .find(|playlist| playlist.uri == uri)
+                        .map(|playlist| playlist.name.clone())
+                });
+
+                send_command(
+                    core,
+                    CoreCommand::SetPlaylistForPhase {
+                        phase,
+                        playlist_uri,
+                    },
+                    ui,
+                );
+
+                let description = playlist_name.unwrap_or_else(|| "nenhuma playlist".into());
+                ui.notification =
+                    Some((format!("{}: {description}", phase.label()), Instant::now()));
+                ui.overlay = None;
+            }
+        }
+        None => {}
+    }
+}
+
+fn normalize_overlay_selection(ui: &mut UiState) {
+    let Some(overlay) = ui.overlay.as_mut() else {
+        return;
+    };
+
+    let (selected, count) = match overlay {
+        Overlay::DevicePicker { selected } => (
+            selected,
+            if ui.core.devices.is_empty() && ui.core.devices_loading {
+                0
+            } else {
+                ui.core.devices.len()
+            },
+        ),
+        Overlay::PlaylistPhasePicker { selected } => (selected, 3),
+        Overlay::PlaylistPicker { selected, .. } => (
+            selected,
+            if ui.core.playlists.is_empty() && ui.core.playlists_loading {
+                0
+            } else {
+                ui.core.playlists.len() + 1
+            },
+        ),
+    };
+
+    if count == 0 {
+        *selected = 0;
+    } else {
+        *selected = (*selected).min(count - 1);
+    }
+}
+
+fn phase_from_index(index: usize) -> Phase {
+    match index {
+        1 => Phase::ShortBreak,
+        2 => Phase::LongBreak,
+        _ => Phase::Work,
+    }
 }
 
 fn send_command(core: &CoreHandle, command: CoreCommand, ui: &mut UiState) {
@@ -150,6 +369,7 @@ fn draw(frame: &mut Frame, ui: &UiState) {
     let chunks = Layout::vertical([
         Constraint::Length(3),
         Constraint::Min(5),
+        Constraint::Length(4),
         Constraint::Length(now_playing_height),
         Constraint::Length(3),
     ])
@@ -157,12 +377,17 @@ fn draw(frame: &mut Frame, ui: &UiState) {
 
     draw_phase(frame, chunks[0], ui);
     draw_timer(frame, chunks[1], ui);
+    draw_configuration(frame, chunks[2], ui);
 
     if let Some(now_playing) = &ui.core.now_playing {
-        draw_now_playing(frame, chunks[2], now_playing);
+        draw_now_playing(frame, chunks[3], now_playing);
     }
 
-    draw_footer(frame, chunks[3], ui);
+    draw_footer(frame, chunks[4], ui);
+
+    if let Some(overlay) = &ui.overlay {
+        draw_overlay(frame, area, ui, overlay);
+    }
 
     if let Some(message) = &ui.error_popup {
         draw_error_popup(frame, area, message);
@@ -170,14 +395,14 @@ fn draw(frame: &mut Frame, ui: &UiState) {
 }
 
 fn draw_phase(frame: &mut Frame, area: Rect, ui: &UiState) {
-    let (label, color) = match ui.core.timer.status {
-        TimerStatus::Running => (ui.core.timer.phase.label(), Color::Green),
-        TimerStatus::Paused => (ui.core.timer.phase.label(), Color::Yellow),
-        TimerStatus::Idle => (ui.core.timer.phase.label(), Color::DarkGray),
+    let color = match ui.core.timer.status {
+        TimerStatus::Running => Color::Green,
+        TimerStatus::Paused => Color::Yellow,
+        TimerStatus::Idle => Color::DarkGray,
     };
 
     let title = Paragraph::new(Line::from(Span::styled(
-        label.to_uppercase(),
+        ui.core.timer.phase.label().to_uppercase(),
         Style::default().fg(color).add_modifier(Modifier::BOLD),
     )))
     .alignment(Alignment::Center)
@@ -188,7 +413,11 @@ fn draw_phase(frame: &mut Frame, area: Rect, ui: &UiState) {
 
 fn draw_timer(frame: &mut Frame, area: Rect, ui: &UiState) {
     let remaining = ui.core.timer.remaining;
-    let time_text = format!("{:02}:{:02}", remaining.as_secs() / 60, remaining.as_secs() % 60);
+    let time_text = format!(
+        "{:02}:{:02}",
+        remaining.as_secs() / 60,
+        remaining.as_secs() % 60
+    );
     let color = match ui.core.timer.status {
         TimerStatus::Running => Color::White,
         TimerStatus::Paused => Color::Yellow,
@@ -203,11 +432,60 @@ fn draw_timer(frame: &mut Frame, area: Rect, ui: &UiState) {
     frame.render_widget(timer, area);
 }
 
-fn draw_now_playing(
-    frame: &mut Frame,
-    area: Rect,
-    now_playing: &crate::events::NowPlaying,
-) {
+fn draw_configuration(frame: &mut Frame, area: Rect, ui: &UiState) {
+    let device_name = ui
+        .core
+        .default_device_id
+        .as_deref()
+        .and_then(|id| ui.core.devices.iter().find(|device| device.id == id))
+        .map(|device| device.name.as_str())
+        .unwrap_or("Dispositivo ativo");
+
+    let work = playlist_name(ui, Phase::Work);
+    let short_break = playlist_name(ui, Phase::ShortBreak);
+    let long_break = playlist_name(ui, Phase::LongBreak);
+
+    let lines = vec![
+        Line::from(vec![
+            Span::styled(
+                "Dispositivo: ",
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(device_name),
+        ]),
+        Line::from(vec![
+            Span::styled("Playlists: ", Style::default().add_modifier(Modifier::BOLD)),
+            Span::raw(format!(
+                "Trabalho: {work} | Curta: {short_break} | Longa: {long_break}"
+            )),
+        ]),
+    ];
+
+    let paragraph = Paragraph::new(lines)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(" configuração "),
+        )
+        .wrap(ratatui::widgets::Wrap { trim: true });
+
+    frame.render_widget(paragraph, area);
+}
+
+fn playlist_name(ui: &UiState, phase: Phase) -> String {
+    match ui.core.phase_playlists.get(phase) {
+        Some(uri) => ui
+            .core
+            .playlists
+            .iter()
+            .find(|playlist| playlist.uri == uri)
+            .map(|playlist| playlist.name.clone())
+            .unwrap_or_else(|| "Playlist indisponível".into()),
+        None => "—".into(),
+    }
+}
+
+fn draw_now_playing(frame: &mut Frame, area: Rect, now_playing: &crate::events::NowPlaying) {
     let artist_text = if now_playing.artists.is_empty() {
         String::new()
     } else {
@@ -230,17 +508,17 @@ fn draw_now_playing(
 
 fn draw_footer(frame: &mut Frame, area: Rect, ui: &UiState) {
     let mut lines = vec![Line::from(Span::styled(
-        " [p] iniciar/pausar  [s] pular  [r] resetar  [d] dispositivos  [l] playlists  [q] sair ",
+        " [p] iniciar/pausar  [s] pular  [r] resetar  [d] dispositivo  [l] playlists  [q/Ctrl+C] sair ",
         Style::default().fg(Color::Cyan),
     ))];
 
-    if let Some((message, when)) = &ui.notification {
-        if when.elapsed() < Duration::from_secs(3) {
-            lines.push(Line::from(Span::styled(
-                format!(" {message} "),
-                Style::default().fg(Color::Magenta),
-            )));
-        }
+    if let Some((message, when)) = &ui.notification
+        && when.elapsed() < Duration::from_secs(3)
+    {
+        lines.push(Line::from(Span::styled(
+            format!(" {message} "),
+            Style::default().fg(Color::Magenta),
+        )));
     }
 
     let footer = Paragraph::new(lines)
@@ -248,6 +526,142 @@ fn draw_footer(frame: &mut Frame, area: Rect, ui: &UiState) {
         .block(Block::default().borders(Borders::ALL));
 
     frame.render_widget(footer, area);
+}
+
+fn draw_overlay(frame: &mut Frame, area: Rect, ui: &UiState, overlay: &Overlay) {
+    let popup_area = centered_rect(70, 75, area);
+    frame.render_widget(Clear, popup_area);
+
+    let (title, items, selected) = match overlay {
+        Overlay::DevicePicker { selected } => {
+            let items = if ui.core.devices.is_empty() && ui.core.devices_loading {
+                vec![ListItem::new("Carregando dispositivos do Spotify...")]
+            } else if ui.core.devices.is_empty() {
+                vec![ListItem::new(
+                    "Nenhum dispositivo encontrado. Pressione 'r' para atualizar.",
+                )]
+            } else {
+                ui.core
+                    .devices
+                    .iter()
+                    .map(|device| {
+                        let active = if device.is_active { " • ativo" } else { "" };
+                        let volume = device
+                            .volume
+                            .map(|volume| format!(" • {volume}%"))
+                            .unwrap_or_default();
+                        let current =
+                            if Some(device.id.as_str()) == ui.core.default_device_id.as_deref() {
+                                " ✓ padrão"
+                            } else {
+                                ""
+                            };
+                        ListItem::new(format!(
+                            "{} ({}){active}{volume}{current}",
+                            device.name, device.kind
+                        ))
+                    })
+                    .collect()
+            };
+            (
+                "Dispositivo  |  ↑/↓ ou j/k: mover  Enter: escolher  Esc: voltar  r: atualizar",
+                items,
+                *selected,
+            )
+        }
+        Overlay::PlaylistPhasePicker { selected } => {
+            let phases = [Phase::Work, Phase::ShortBreak, Phase::LongBreak];
+            let items = phases
+                .iter()
+                .map(|phase| {
+                    let current = playlist_name(ui, *phase);
+                    ListItem::new(format!("{}  —  {current}", phase.label()))
+                })
+                .collect();
+            (
+                "Fase  |  ↑/↓ ou j/k: mover  Enter: continuar  Esc: voltar",
+                items,
+                *selected,
+            )
+        }
+        Overlay::PlaylistPicker { phase, selected } => {
+            let items = if ui.core.playlists.is_empty() && ui.core.playlists_loading {
+                vec![ListItem::new("Carregando playlists do Spotify...")]
+            } else {
+                let mut items = vec![ListItem::new("— Nenhuma playlist —")];
+                items.extend(ui.core.playlists.iter().map(playlist_list_item));
+                items
+            };
+            (
+                match phase {
+                    Phase::Work => {
+                        "Trabalho  |  ↑/↓ ou j/k: mover  Enter: selecionar  Esc: voltar  r: atualizar"
+                    }
+                    Phase::ShortBreak => {
+                        "Pausa Curta  |  ↑/↓ ou j/k: mover  Enter: selecionar  Esc: voltar  r: atualizar"
+                    }
+                    Phase::LongBreak => {
+                        "Pausa Longa  |  ↑/↓ ou j/k: mover  Enter: selecionar  Esc: voltar  r: atualizar"
+                    }
+                },
+                items,
+                *selected,
+            )
+        }
+    };
+
+    let list = List::new(items)
+        .block(Block::default().borders(Borders::ALL).title(title))
+        .highlight_style(
+            Style::default()
+                .bg(Color::Blue)
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        )
+        .highlight_symbol("› ");
+
+    let mut list_state = ListState::default();
+    let can_select = match overlay {
+        Overlay::DevicePicker { .. } => !ui.core.devices.is_empty() || !ui.core.devices_loading,
+        Overlay::PlaylistPhasePicker { .. } => true,
+        Overlay::PlaylistPicker { .. } => {
+            !ui.core.playlists.is_empty() || !ui.core.playlists_loading
+        }
+    };
+    if can_select {
+        list_state.select(Some(selected));
+    }
+
+    frame.render_stateful_widget(list, popup_area, &mut list_state);
+}
+
+fn playlist_list_item(playlist: &PlaylistInfo) -> ListItem<'static> {
+    let owner = playlist
+        .owner
+        .as_deref()
+        .map(|owner| format!(" — {owner}"))
+        .unwrap_or_default();
+    let tracks = playlist
+        .track_count
+        .map(|count| format!(" — {count} faixas"))
+        .unwrap_or_default();
+
+    ListItem::new(format!("{}{owner}{tracks}", playlist.name))
+}
+
+fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
+    let vertical = Layout::vertical([
+        Constraint::Percentage((100 - percent_y) / 2),
+        Constraint::Percentage(percent_y),
+        Constraint::Percentage((100 - percent_y) / 2),
+    ])
+    .split(area);
+    Layout::horizontal([
+        Constraint::Percentage((100 - percent_x) / 2),
+        Constraint::Percentage(percent_x),
+        Constraint::Percentage((100 - percent_x) / 2),
+    ])
+    .split(vertical[1])[1]
 }
 
 fn draw_error_popup(frame: &mut Frame, area: Rect, message: &str) {
@@ -279,4 +693,3 @@ fn draw_error_popup(frame: &mut Frame, area: Rect, message: &str) {
 fn format_secs(seconds: u64) -> String {
     format!("{:02}:{:02}", seconds / 60, seconds % 60)
 }
-

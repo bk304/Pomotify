@@ -1,7 +1,10 @@
+use trata::trata;
+
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-use tokio::sync::{mpsc, mpsc::UnboundedSender};
+use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::events::{CoreEvent, Phase, TimerState, TimerStatus};
 
@@ -13,6 +16,7 @@ pub(super) enum Command {
     Resume,
     SkipPhase,
     Reset,
+    Shutdown { reply: oneshot::Sender<()> },
 }
 
 enum Callback {
@@ -43,7 +47,7 @@ fn send_callback(callback: Callback) {
     }
 }
 
-fn count_down_callback(remaining: Duration, mode: &trata::trata::TimerMode, running: bool) {
+fn count_down_callback(remaining: Duration, mode: &trata::TimerMode, running: bool) {
     send_callback(Callback::Tick {
         remaining,
         phase: phase_from_mode(mode),
@@ -51,23 +55,23 @@ fn count_down_callback(remaining: Duration, mode: &trata::trata::TimerMode, runn
     });
 }
 
-fn section_ended_callback(mode: &trata::trata::TimerMode) {
+fn section_ended_callback(mode: &trata::TimerMode) {
     send_callback(Callback::SectionEnded(phase_from_mode(mode)));
 }
 
-fn phase_from_mode(mode: &trata::trata::TimerMode) -> Phase {
+fn phase_from_mode(mode: &trata::TimerMode) -> Phase {
     match mode {
-        trata::trata::TimerMode::Work => Phase::Work,
-        trata::trata::TimerMode::ShortBreak => Phase::ShortBreak,
-        trata::trata::TimerMode::LongBreak => Phase::LongBreak,
+        trata::TimerMode::Work => Phase::Work,
+        trata::TimerMode::ShortBreak => Phase::ShortBreak,
+        trata::TimerMode::LongBreak => Phase::LongBreak,
     }
 }
 
-fn make_timer(config: &trata::trata::Config) -> trata::trata::TrataTimer {
-    trata::trata::TrataTimer::new(config, count_down_callback, section_ended_callback)
+fn make_timer(config: &trata::Config) -> trata::TrataTimer {
+    trata::TrataTimer::new(config, count_down_callback, section_ended_callback)
 }
 
-fn initial_state(config: &trata::trata::Config) -> TimerState {
+fn initial_state(config: &trata::Config) -> TimerState {
     TimerState {
         phase: Phase::Work,
         remaining: Duration::from_secs(u64::from(config.work_length_minutes) * 60),
@@ -76,7 +80,7 @@ fn initial_state(config: &trata::trata::Config) -> TimerState {
 }
 
 pub(super) async fn run(
-    config: trata::trata::Config,
+    config: trata::Config,
     mut command_rx: mpsc::Receiver<Command>,
     update_tx: mpsc::UnboundedSender<CoreUpdate>,
 ) {
@@ -94,6 +98,8 @@ pub(super) async fn run(
 
     let mut pump = tokio::time::interval(Duration::from_millis(30));
     pump.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    let mut shutdown_reply = None;
 
     loop {
         tokio::select! {
@@ -115,6 +121,7 @@ pub(super) async fn run(
                             timer.play_pause_timer();
                             state.status = TimerStatus::Running;
                             let _ = update_tx.send(CoreUpdate::TimerState(state.clone()));
+                            let _ = update_tx.send(CoreUpdate::ResumePlaybackForTimer);
                         }
                     }
                     Command::Pause => {
@@ -122,6 +129,7 @@ pub(super) async fn run(
                             timer.play_pause_timer();
                             state.status = TimerStatus::Paused;
                             let _ = update_tx.send(CoreUpdate::TimerState(state.clone()));
+                            let _ = update_tx.send(CoreUpdate::PausePlaybackForTimer);
                         }
                     }
                     Command::Resume => {
@@ -129,13 +137,14 @@ pub(super) async fn run(
                             timer.play_pause_timer();
                             state.status = TimerStatus::Running;
                             let _ = update_tx.send(CoreUpdate::TimerState(state.clone()));
+                            let _ = update_tx.send(CoreUpdate::ResumePlaybackForTimer);
                         }
                     }
                     Command::SkipPhase => {
+                        // `end_section_early` aciona o mesmo callback usado
+                        // pelo término natural. O próximo estado é iniciado
+                        // uma única vez ao processar SectionEnded abaixo.
                         timer.end_section_early();
-                        timer.start_timer();
-                        state.status = TimerStatus::Running;
-                        let _ = update_tx.send(CoreUpdate::TimerState(state.clone()));
                     }
                     Command::Reset => {
                         // Descarta callbacks pendentes do timer anterior.
@@ -143,6 +152,13 @@ pub(super) async fn run(
                         timer = make_timer(&config);
                         state = initial_state(&config);
                         let _ = update_tx.send(CoreUpdate::TimerState(state.clone()));
+                        // Reset sempre pausa o playback, mesmo quando o timer
+                        // já estava em Idle e não houve mudança de status.
+                        let _ = update_tx.send(CoreUpdate::ResetPlayback);
+                    }
+                    Command::Shutdown { reply } => {
+                        shutdown_reply = Some(reply);
+                        break;
                     }
                 }
             }
@@ -169,7 +185,11 @@ pub(super) async fn run(
                             status,
                         };
 
-                        if previous_phase != phase && status == TimerStatus::Running {
+                        // A troca de fase pode ser reportada pelo Trata antes
+                        // de `running` voltar a true. A fase já mudou mesmo
+                        // assim, então a automação precisa receber o evento
+                        // independentemente do status momentâneo do timer.
+                        if previous_phase != phase {
                             let _ = update_tx.send(CoreUpdate::Event(CoreEvent::SessionStarted { phase }));
                         }
 
@@ -188,6 +208,13 @@ pub(super) async fn run(
                     }
                     Callback::SectionEnded(phase) => {
                         let _ = update_tx.send(CoreUpdate::Event(CoreEvent::SessionEnded { phase }));
+
+                        // O Trata avança para a próxima fase, mas deixa o
+                        // cronômetro parado ao encerrar uma seção. É necessário
+                        // iniciá-lo novamente tanto no término natural quanto
+                        // ao pular uma fase. O novo Tick publicará a fase e o
+                        // status efetivos.
+                        timer.start_timer();
                     }
                 }
             }
@@ -200,9 +227,13 @@ pub(super) async fn run(
 
     // Remove o sender global ao encerrar o serviço para que callbacks tardios
     // não tentem enviar para uma tarefa que já não existe.
-    if let Some(slot) = CALLBACK_TX.get() {
-        if let Ok(mut sender) = slot.lock() {
-            *sender = None;
-        }
+    if let Some(slot) = CALLBACK_TX.get()
+        && let Ok(mut sender) = slot.lock()
+    {
+        *sender = None;
+    }
+
+    if let Some(reply) = shutdown_reply {
+        let _ = reply.send(());
     }
 }

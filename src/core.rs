@@ -1,13 +1,15 @@
-use std::time::Duration;
+use std::{collections::VecDeque, time::Duration};
 
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use trata::trata;
 
 use crate::events::{
-    CoreCommand, CoreEvent, CoreOperation, CoreState, DeviceInfo, NowPlaying, PlaylistInfo,
+    CoreCommand, CoreEvent, CoreOperation, CoreState, DeviceInfo, NowPlaying, Phase, PlaylistInfo,
     TimerState,
 };
 
 mod automation;
+mod settings;
 mod spotify;
 mod timer;
 
@@ -17,14 +19,14 @@ const EVENT_CHANNEL_CAPACITY: usize = 64;
 
 /// Configuração dos serviços que compõem o core.
 pub struct CoreConfig {
-    pub timer: trata::trata::Config,
+    pub timer: trata::Config,
     pub spotify_poll_interval: Duration,
 }
 
 impl Default for CoreConfig {
     fn default() -> Self {
         Self {
-            timer: trata::trata::Config {
+            timer: trata::Config {
                 work_length_minutes: 25,
                 short_break_length_minutes: 5,
                 long_break_length_minutes: 15,
@@ -37,13 +39,15 @@ impl Default for CoreConfig {
     }
 }
 
-/// Interface pública do core. A GUI/TUI só conhece este handle e os tipos
-/// públicos de `events.rs`.
+/// Interface pública do core. GUI/TUI só precisam conhecer este handle e os
+/// tipos públicos de `events.rs`.
 #[derive(Clone)]
 pub struct CoreHandle {
     command_tx: mpsc::Sender<CoreCommand>,
     state_rx: watch::Receiver<CoreState>,
     event_tx: broadcast::Sender<CoreEvent>,
+    shutdown_tx: watch::Sender<bool>,
+    shutdown_complete_rx: watch::Receiver<bool>,
 }
 
 /// Inicializa Spotify, timer, roteamento de comandos e canais de eventos.
@@ -54,25 +58,43 @@ pub(super) enum CoreUpdate {
     TimerState(TimerState),
     NowPlaying(Option<NowPlaying>),
     Devices(Vec<DeviceInfo>),
+    DevicesLoading(bool),
     Playlists(Vec<PlaylistInfo>),
+    PlaylistsLoading(bool),
     DefaultDevice(Option<String>),
     Event(CoreEvent),
+    PausePlaybackForTimer,
+    ResumePlaybackForTimer,
+    ResetPlayback,
+    InitialLoadComplete,
 }
 
 impl Core {
     /// Conecta ao Spotify e inicia os serviços em tarefas Tokio independentes.
     ///
-    /// A autenticação é concluída antes do retorno para que o prompt do
-    /// `rspotify` não concorra com a entrada da TUI no terminal.
+    /// As preferências são carregadas antes da conexão, para que o worker do
+    /// Spotify já conheça o dispositivo salvo quando receber os primeiros
+    /// comandos de reprodução. IDs inválidos são reconciliados após a primeira
+    /// consulta de dispositivos/playlists.
     pub async fn start(config: CoreConfig) -> Result<CoreHandle, String> {
-        let spotify = spotify::SpotifyService::connect().await?;
+        let settings = settings::SettingsStore::load();
+        let initial_state = CoreState {
+            default_device_id: settings.default_device_id(),
+            phase_playlists: settings.phase_playlists(),
+            ..CoreState::default()
+        };
+
+        let spotify =
+            spotify::SpotifyService::connect(initial_state.default_device_id.clone()).await?;
 
         let (command_tx, command_rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
-        let (state_tx, state_rx) = watch::channel(CoreState::default());
+        let (state_tx, state_rx) = watch::channel(initial_state.clone());
         let (event_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (shutdown_complete_tx, shutdown_complete_rx) = watch::channel(false);
 
         let (update_tx, update_rx) = mpsc::unbounded_channel();
-        let (automation_event_tx, automation_event_rx) = mpsc::channel(SERVICE_CHANNEL_CAPACITY);
+        let (automation_tx, automation_rx) = mpsc::channel(SERVICE_CHANNEL_CAPACITY);
         let (timer_command_tx, timer_command_rx) = mpsc::channel(SERVICE_CHANNEL_CAPACITY);
         let (spotify_command_tx, spotify_command_rx) = mpsc::channel(SERVICE_CHANNEL_CAPACITY);
 
@@ -85,9 +107,10 @@ impl Core {
         tokio::spawn(spotify.run(config.spotify_poll_interval, spotify_command_rx, update_tx));
 
         tokio::spawn(automation::run(
-            automation_event_rx,
+            automation_rx,
             spotify_command_tx.clone(),
             event_tx.clone(),
+            initial_state.phase_playlists.clone(),
         ));
 
         tokio::spawn(run_router(
@@ -95,15 +118,21 @@ impl Core {
             timer_command_tx,
             spotify_command_tx,
             update_rx,
-            automation_event_tx,
+            automation_tx,
             state_tx,
             event_tx.clone(),
+            initial_state,
+            settings,
+            shutdown_rx,
+            shutdown_complete_tx,
         ));
 
         Ok(CoreHandle {
             command_tx,
             state_rx,
             event_tx,
+            shutdown_tx,
+            shutdown_complete_rx,
         })
     }
 }
@@ -139,6 +168,20 @@ impl CoreHandle {
     pub fn subscribe_events(&self) -> broadcast::Receiver<CoreEvent> {
         self.event_tx.subscribe()
     }
+
+    /// Encerra os serviços do core e solicita a pausa do playback do Spotify.
+    /// É seguro chamar mais de uma vez; chamadas adicionais aguardam o mesmo
+    /// encerramento.
+    pub async fn shutdown(&self) {
+        self.shutdown_tx.send_replace(true);
+
+        let mut complete = self.shutdown_complete_rx.clone();
+        while !*complete.borrow() {
+            if complete.changed().await.is_err() {
+                break;
+            }
+        }
+    }
 }
 
 async fn run_router(
@@ -146,12 +189,17 @@ async fn run_router(
     timer_tx: mpsc::Sender<timer::Command>,
     spotify_tx: mpsc::Sender<spotify::Command>,
     mut update_rx: mpsc::UnboundedReceiver<CoreUpdate>,
-    automation_event_tx: mpsc::Sender<CoreEvent>,
+    automation_tx: mpsc::Sender<automation::Command>,
     state_tx: watch::Sender<CoreState>,
     event_tx: broadcast::Sender<CoreEvent>,
+    mut state: CoreState,
+    mut settings: settings::SettingsStore,
+    mut shutdown_rx: watch::Receiver<bool>,
+    shutdown_complete_tx: watch::Sender<bool>,
 ) {
-    let mut state = CoreState::default();
     let mut updates_open = true;
+    let mut spotify_initialized = false;
+    let mut pending_timer_commands = VecDeque::new();
 
     loop {
         tokio::select! {
@@ -162,28 +210,48 @@ async fn run_router(
 
                 match command {
                     CoreCommand::StartTimer => {
-                        if timer_tx.send(timer::Command::Start).await.is_err() {
-                            publish_error(&event_tx, CoreOperation::Timer, "O serviço de timer foi encerrado".into());
+                        if spotify_initialized {
+                            if timer_tx.send(timer::Command::Start).await.is_err() {
+                                publish_error(&event_tx, CoreOperation::Timer, "O serviço de timer foi encerrado".into());
+                            }
+                        } else {
+                            pending_timer_commands.push_back(timer::Command::Start);
                         }
                     }
                     CoreCommand::PauseTimer => {
-                        if timer_tx.send(timer::Command::Pause).await.is_err() {
-                            publish_error(&event_tx, CoreOperation::Timer, "O serviço de timer foi encerrado".into());
+                        if spotify_initialized {
+                            if timer_tx.send(timer::Command::Pause).await.is_err() {
+                                publish_error(&event_tx, CoreOperation::Timer, "O serviço de timer foi encerrado".into());
+                            }
+                        } else {
+                            pending_timer_commands.push_back(timer::Command::Pause);
                         }
                     }
                     CoreCommand::ResumeTimer => {
-                        if timer_tx.send(timer::Command::Resume).await.is_err() {
-                            publish_error(&event_tx, CoreOperation::Timer, "O serviço de timer foi encerrado".into());
+                        if spotify_initialized {
+                            if timer_tx.send(timer::Command::Resume).await.is_err() {
+                                publish_error(&event_tx, CoreOperation::Timer, "O serviço de timer foi encerrado".into());
+                            }
+                        } else {
+                            pending_timer_commands.push_back(timer::Command::Resume);
                         }
                     }
                     CoreCommand::SkipPhase => {
-                        if timer_tx.send(timer::Command::SkipPhase).await.is_err() {
-                            publish_error(&event_tx, CoreOperation::Timer, "O serviço de timer foi encerrado".into());
+                        if spotify_initialized {
+                            if timer_tx.send(timer::Command::SkipPhase).await.is_err() {
+                                publish_error(&event_tx, CoreOperation::Timer, "O serviço de timer foi encerrado".into());
+                            }
+                        } else {
+                            pending_timer_commands.push_back(timer::Command::SkipPhase);
                         }
                     }
                     CoreCommand::ResetTimer => {
-                        if timer_tx.send(timer::Command::Reset).await.is_err() {
-                            publish_error(&event_tx, CoreOperation::Timer, "O serviço de timer foi encerrado".into());
+                        if spotify_initialized {
+                            if timer_tx.send(timer::Command::Reset).await.is_err() {
+                                publish_error(&event_tx, CoreOperation::Timer, "O serviço de timer foi encerrado".into());
+                            }
+                        } else {
+                            pending_timer_commands.push_back(timer::Command::Reset);
                         }
                     }
                     CoreCommand::PausePlayback { device_id } => {
@@ -216,6 +284,30 @@ async fn run_router(
                             publish_error(&event_tx, CoreOperation::SpotifySettings, "O serviço do Spotify foi encerrado".into());
                         }
                     }
+                    CoreCommand::SetPlaylistForPhase { phase, playlist_uri } => {
+                        if settings.set_playlist_for_phase(phase, playlist_uri.clone())
+                            && let Err(error) = settings.save() {
+                                publish_error(
+                                    &event_tx,
+                                    CoreOperation::SpotifySettings,
+                                    format!("Não foi possível salvar as configurações: {error}"),
+                                );
+                            }
+
+                        state.phase_playlists = settings.phase_playlists();
+                        state_tx.send_replace(state.clone());
+
+                        if automation_tx.send(automation::Command::SetPlaylistForPhase {
+                            phase,
+                            playlist_uri,
+                        }).await.is_err() {
+                            publish_error(
+                                &event_tx,
+                                CoreOperation::SpotifySettings,
+                                "O serviço de automação foi encerrado".into(),
+                            );
+                        }
+                    }
                 }
             }
 
@@ -230,6 +322,21 @@ async fn run_router(
                         state.timer = timer;
                         state_tx.send_replace(state.clone());
                     }
+                    CoreUpdate::PausePlaybackForTimer => {
+                        if automation_tx.send(automation::Command::TimerPaused).await.is_err() {
+                            publish_error(&event_tx, CoreOperation::SpotifyPlayback, "O serviço de automação foi encerrado".into());
+                        }
+                    }
+                    CoreUpdate::ResumePlaybackForTimer => {
+                        if automation_tx.send(automation::Command::TimerResumed).await.is_err() {
+                            publish_error(&event_tx, CoreOperation::SpotifyPlayback, "O serviço de automação foi encerrado".into());
+                        }
+                    }
+                    CoreUpdate::ResetPlayback => {
+                        if automation_tx.send(automation::Command::TimerReset).await.is_err() {
+                            publish_error(&event_tx, CoreOperation::SpotifyPlayback, "O serviço de automação foi encerrado".into());
+                        }
+                    }
                     CoreUpdate::NowPlaying(now_playing) => {
                         state.now_playing = now_playing;
                         state_tx.send_replace(state.clone());
@@ -238,18 +345,63 @@ async fn run_router(
                         state.devices = devices;
                         state_tx.send_replace(state.clone());
                     }
+                    CoreUpdate::DevicesLoading(loading) => {
+                        state.devices_loading = loading;
+                        state_tx.send_replace(state.clone());
+                    }
                     CoreUpdate::Playlists(playlists) => {
+                        // Uma playlist apagada, privada ou que deixou de estar
+                        // acessível não deve permanecer selecionada para sempre.
+                        if settings.reconcile_playlists(&playlists) {
+                            if let Err(error) = settings.save() {
+                                publish_error(
+                                    &event_tx,
+                                    CoreOperation::SpotifySettings,
+                                    format!("Não foi possível salvar as configurações corrigidas: {error}"),
+                                );
+                            }
+
+                            state.phase_playlists = settings.phase_playlists();
+                            for phase in [Phase::Work, Phase::ShortBreak, Phase::LongBreak] {
+                                let playlist_uri = state.phase_playlists.get(phase).map(str::to_owned);
+                                if automation_tx.send(automation::Command::SetPlaylistForPhase {
+                                    phase,
+                                    playlist_uri,
+                                }).await.is_err() {
+                                    publish_error(
+                                        &event_tx,
+                                        CoreOperation::SpotifySettings,
+                                        "O serviço de automação foi encerrado".into(),
+                                    );
+                                    break;
+                                }
+                            }
+                        }
+
                         state.playlists = playlists;
                         state_tx.send_replace(state.clone());
                     }
+                    CoreUpdate::PlaylistsLoading(loading) => {
+                        state.playlists_loading = loading;
+                        state_tx.send_replace(state.clone());
+                    }
                     CoreUpdate::DefaultDevice(device_id) => {
+                        if settings.set_default_device(device_id.clone())
+                            && let Err(error) = settings.save() {
+                                publish_error(
+                                    &event_tx,
+                                    CoreOperation::SpotifySettings,
+                                    format!("Não foi possível salvar o dispositivo padrão: {error}"),
+                                );
+                            }
+
                         state.default_device_id = device_id;
                         state_tx.send_replace(state.clone());
                     }
                     CoreUpdate::Event(event) => {
-                        // O router apenas distribui o evento. As regras de
-                        // integração entre timer e Spotify vivem em automation.rs.
-                        if automation_event_tx.send(event.clone()).await.is_err() {
+                        // O router distribui os eventos. A integração entre
+                        // timer e Spotify fica em automation.rs.
+                        if automation_tx.send(automation::Command::Event(event.clone())).await.is_err() {
                             publish_error(
                                 &event_tx,
                                 CoreOperation::SpotifyPlayback,
@@ -258,10 +410,70 @@ async fn run_router(
                         }
                         let _ = event_tx.send(event);
                     }
+                    CoreUpdate::InitialLoadComplete => {
+                        spotify_initialized = true;
+                        while let Some(command) = pending_timer_commands.pop_front() {
+                            if timer_tx.send(command).await.is_err() {
+                                publish_error(
+                                    &event_tx,
+                                    CoreOperation::Timer,
+                                    "O serviço de timer foi encerrado".into(),
+                                );
+                                pending_timer_commands.clear();
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            changed = shutdown_rx.changed() => {
+                // Se todos os handles forem descartados sem uma chamada
+                // explícita a shutdown(), também fazemos o encerramento limpo.
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    break;
                 }
             }
         }
     }
+
+    // Primeiro encerra a automação para garantir que ela não envie novos
+    // comandos de playback depois da solicitação de pausa final.
+    let (automation_reply_tx, automation_reply_rx) = oneshot::channel();
+    if automation_tx
+        .send(automation::Command::Shutdown {
+            reply: automation_reply_tx,
+        })
+        .await
+        .is_ok()
+    {
+        let _ = automation_reply_rx.await;
+    }
+
+    let (timer_reply_tx, timer_reply_rx) = oneshot::channel();
+    if timer_tx
+        .send(timer::Command::Shutdown {
+            reply: timer_reply_tx,
+        })
+        .await
+        .is_ok()
+    {
+        let _ = timer_reply_rx.await;
+    }
+
+    // O worker só confirma depois de tentar pausar a reprodução atual.
+    let (spotify_reply_tx, spotify_reply_rx) = oneshot::channel();
+    if spotify_tx
+        .send(spotify::Command::Shutdown {
+            reply: spotify_reply_tx,
+        })
+        .await
+        .is_ok()
+    {
+        let _ = spotify_reply_rx.await;
+    }
+
+    shutdown_complete_tx.send_replace(true);
 }
 
 fn publish_error(
