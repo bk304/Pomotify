@@ -1,12 +1,29 @@
 [package]
 name = "pomotify"
+description = "A Spotify-integrated Pomodoro timer for managing focused work sessions and breaks."
 version = "0.1.0"
 edition = "2024"
+authors = ["Bruno Krügel"]
+repository = "https://github.com/bk304/Pomotify"
+
+[package.metadata.wix]
+upgrade-guid = "A529FD76-4046-4AAF-94E4-4EE84829B875"
+path-guid = "66985EAD-DDF3-405E-9FB1-32062BE66B14"
+license = false
+eula = false
 
 [dependencies]
 crossterm = "0.29.0"
+directories = "6.0.0"
 env_logger = "0.11.12"
 ratatui = "0.30.2"
 rspotify = { version = "0.16.1", features = ["cli", "env-file"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 tokio = { version = "1.54.1", features = ["full"] }
 trata = "0.1.0"
+
+# The profile that 'dist' will build with
+[profile.dist]
+inherits = "release"
+lto = "thin"
