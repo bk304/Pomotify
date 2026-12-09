@@ -1,0 +1,119 @@
+use std::time::Duration;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Phase {
+    #[default]
+    Work,
+    ShortBreak,
+    LongBreak,
+}
+
+impl Phase {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Work => "Trabalho",
+            Self::ShortBreak => "Pausa Curta",
+            Self::LongBreak => "Pausa Longa",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TimerStatus {
+    /// O timer ainda não foi iniciado ou foi reiniciado.
+    #[default]
+    Idle,
+    Running,
+    Paused,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TimerState {
+    pub phase: Phase,
+    pub remaining: Duration,
+    pub status: TimerStatus,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NowPlaying {
+    pub title: String,
+    pub artists: Vec<String>,
+    pub album: Option<String>,
+    pub progress: Duration,
+    pub duration: Duration,
+    pub image_url: Option<String>,
+    pub is_playing: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceInfo {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub is_active: bool,
+    pub volume: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlaylistInfo {
+    pub uri: String,
+    pub name: String,
+    pub owner: Option<String>,
+    pub track_count: Option<u32>,
+}
+
+/// Snapshot do estado atual da aplicação. É publicado via `watch`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CoreState {
+    pub timer: TimerState,
+    pub now_playing: Option<NowPlaying>,
+    pub devices: Vec<DeviceInfo>,
+    pub playlists: Vec<PlaylistInfo>,
+    pub default_device_id: Option<String>,
+}
+
+/// Intenções enviadas pela GUI/TUI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CoreCommand {
+    // Timer
+    StartTimer,
+    PauseTimer,
+    ResumeTimer,
+    SkipPhase,
+    ResetTimer,
+
+    // Spotify playback
+    PausePlayback { device_id: Option<String> },
+    ResumePlayback { device_id: Option<String> },
+    PlayPlaylist {
+        uri: String,
+        device_id: Option<String>,
+    },
+
+    // Spotify data
+    RefreshDevices,
+    RefreshPlaylists,
+
+    // Preferência local de dispositivo padrão
+    SetDefaultDevice { id: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoreOperation {
+    Timer,
+    SpotifyPlayback,
+    SpotifyDevices,
+    SpotifyPlaylists,
+    SpotifySettings,
+}
+
+/// Acontecimentos pontuais publicados via `broadcast`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CoreEvent {
+    SessionStarted { phase: Phase },
+    SessionEnded { phase: Phase },
+    Error {
+        operation: CoreOperation,
+        message: String,
+    },
+}
