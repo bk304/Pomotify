@@ -1,7 +1,7 @@
 [package]
 name = "pomotify"
 description = "A Spotify-integrated Pomodoro timer for managing focused work sessions and breaks."
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 authors = ["Bruno Krügel"]
 repository = "https://github.com/bk304/Pomotify"
