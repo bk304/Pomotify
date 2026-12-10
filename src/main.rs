@@ -5,14 +5,20 @@ mod events;
 mod tui;
 mod updater;
 
+use clap::Parser;
 use std::io;
 
 use crate::core::{Core, CoreConfig};
 use crate::events::CoreCommand;
 use crate::updater::UpdaterHandle;
 
+#[derive(Parser)]
+#[command(version, about)]
+struct Args;
+
 #[tokio::main]
 async fn main() -> io::Result<()> {
+    let _args = Args::parse();
     env_logger::init();
 
     // Mantém os tempos curtos do main.rs original para facilitar os testes.
