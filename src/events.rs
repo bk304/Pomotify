@@ -118,12 +118,15 @@ pub enum CoreCommand {
     ResetTimer,
 
     // Spotify playback
+    #[allow(dead_code)]
     PausePlayback {
         device_id: Option<String>,
     },
+    #[allow(dead_code)]
     ResumePlayback {
         device_id: Option<String>,
     },
+    #[allow(dead_code)]
     PlayPlaylist {
         uri: String,
         device_id: Option<String>,

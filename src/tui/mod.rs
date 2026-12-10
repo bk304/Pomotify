@@ -20,9 +20,9 @@ use crate::{
 
 #[derive(Clone)]
 enum Overlay {
-    DevicePicker { selected: usize },
-    PlaylistPhasePicker { selected: usize },
-    PlaylistPicker { phase: Phase, selected: usize },
+    Device { selected: usize },
+    PlaylistPhase { selected: usize },
+    Playlist { phase: Phase, selected: usize },
 }
 
 #[derive(Default)]
@@ -144,9 +144,10 @@ fn handle_overlay_key(core: &CoreHandle, ui: &mut UiState, key: KeyCode) {
         }
         KeyCode::Char('r') | KeyCode::Char('R') => {
             let command = match ui.overlay.as_ref() {
-                Some(Overlay::DevicePicker { .. }) => Some(CoreCommand::RefreshDevices),
-                Some(Overlay::PlaylistPhasePicker { .. })
-                | Some(Overlay::PlaylistPicker { .. }) => Some(CoreCommand::RefreshPlaylists),
+                Some(Overlay::Device { .. }) => Some(CoreCommand::RefreshDevices),
+                Some(Overlay::PlaylistPhase { .. }) | Some(Overlay::Playlist { .. }) => {
+                    Some(CoreCommand::RefreshPlaylists)
+                }
                 None => None,
             };
             if let Some(command) = command {
@@ -166,7 +167,7 @@ fn handle_overlay_key(core: &CoreHandle, ui: &mut UiState, key: KeyCode) {
     };
 
     let (selected, item_count) = match overlay {
-        Overlay::DevicePicker { selected } => (
+        Overlay::Device { selected } => (
             *selected,
             if ui.core.devices.is_empty() && ui.core.devices_loading {
                 0
@@ -174,8 +175,8 @@ fn handle_overlay_key(core: &CoreHandle, ui: &mut UiState, key: KeyCode) {
                 ui.core.devices.len()
             },
         ),
-        Overlay::PlaylistPhasePicker { selected } => (*selected, 3),
-        Overlay::PlaylistPicker { selected, .. } => (
+        Overlay::PlaylistPhase { selected } => (*selected, 3),
+        Overlay::Playlist { selected, .. } => (
             *selected,
             if ui.core.playlists.is_empty() && ui.core.playlists_loading {
                 0
@@ -202,9 +203,9 @@ fn handle_overlay_key(core: &CoreHandle, ui: &mut UiState, key: KeyCode) {
     };
 
     match overlay {
-        Overlay::DevicePicker { selected }
-        | Overlay::PlaylistPhasePicker { selected }
-        | Overlay::PlaylistPicker { selected, .. } => *selected = next,
+        Overlay::Device { selected }
+        | Overlay::PlaylistPhase { selected }
+        | Overlay::Playlist { selected, .. } => *selected = next,
     }
 }
 
@@ -216,17 +217,17 @@ fn open_device_picker(core: &CoreHandle, ui: &mut UiState) {
         .iter()
         .position(|device| Some(device.id.as_str()) == ui.core.default_device_id.as_deref())
         .unwrap_or(0);
-    ui.overlay = Some(Overlay::DevicePicker { selected });
+    ui.overlay = Some(Overlay::Device { selected });
 }
 
 fn open_playlist_phase_picker(core: &CoreHandle, ui: &mut UiState) {
     send_command(core, CoreCommand::RefreshPlaylists, ui);
-    ui.overlay = Some(Overlay::PlaylistPhasePicker { selected: 0 });
+    ui.overlay = Some(Overlay::PlaylistPhase { selected: 0 });
 }
 
 fn confirm_overlay(core: &CoreHandle, ui: &mut UiState) {
     match ui.overlay.clone() {
-        Some(Overlay::DevicePicker { selected }) => {
+        Some(Overlay::Device { selected }) => {
             let device = ui
                 .core
                 .devices
@@ -240,7 +241,7 @@ fn confirm_overlay(core: &CoreHandle, ui: &mut UiState) {
                 ui.overlay = None;
             }
         }
-        Some(Overlay::PlaylistPhasePicker { selected }) => {
+        Some(Overlay::PlaylistPhase { selected }) => {
             let phase = phase_from_index(selected);
             let selected_playlist = ui
                 .core
@@ -256,12 +257,12 @@ fn confirm_overlay(core: &CoreHandle, ui: &mut UiState) {
                 .unwrap_or(0);
 
             send_command(core, CoreCommand::RefreshPlaylists, ui);
-            ui.overlay = Some(Overlay::PlaylistPicker {
+            ui.overlay = Some(Overlay::Playlist {
                 phase,
                 selected: selected_playlist,
             });
         }
-        Some(Overlay::PlaylistPicker { phase, selected }) => {
+        Some(Overlay::Playlist { phase, selected }) => {
             if ui.core.playlists.is_empty() && ui.core.playlists_loading {
                 return;
             }
@@ -309,7 +310,7 @@ fn normalize_overlay_selection(ui: &mut UiState) {
     };
 
     let (selected, count) = match overlay {
-        Overlay::DevicePicker { selected } => (
+        Overlay::Device { selected } => (
             selected,
             if ui.core.devices.is_empty() && ui.core.devices_loading {
                 0
@@ -317,8 +318,8 @@ fn normalize_overlay_selection(ui: &mut UiState) {
                 ui.core.devices.len()
             },
         ),
-        Overlay::PlaylistPhasePicker { selected } => (selected, 3),
-        Overlay::PlaylistPicker { selected, .. } => (
+        Overlay::PlaylistPhase { selected } => (selected, 3),
+        Overlay::Playlist { selected, .. } => (
             selected,
             if ui.core.playlists.is_empty() && ui.core.playlists_loading {
                 0
@@ -533,7 +534,7 @@ fn draw_overlay(frame: &mut Frame, area: Rect, ui: &UiState, overlay: &Overlay) 
     frame.render_widget(Clear, popup_area);
 
     let (title, items, selected) = match overlay {
-        Overlay::DevicePicker { selected } => {
+        Overlay::Device { selected } => {
             let items = if ui.core.devices.is_empty() && ui.core.devices_loading {
                 vec![ListItem::new("Carregando dispositivos do Spotify...")]
             } else if ui.core.devices.is_empty() {
@@ -569,7 +570,7 @@ fn draw_overlay(frame: &mut Frame, area: Rect, ui: &UiState, overlay: &Overlay) 
                 *selected,
             )
         }
-        Overlay::PlaylistPhasePicker { selected } => {
+        Overlay::PlaylistPhase { selected } => {
             let phases = [Phase::Work, Phase::ShortBreak, Phase::LongBreak];
             let items = phases
                 .iter()
@@ -584,7 +585,7 @@ fn draw_overlay(frame: &mut Frame, area: Rect, ui: &UiState, overlay: &Overlay) 
                 *selected,
             )
         }
-        Overlay::PlaylistPicker { phase, selected } => {
+        Overlay::Playlist { phase, selected } => {
             let items = if ui.core.playlists.is_empty() && ui.core.playlists_loading {
                 vec![ListItem::new("Carregando playlists do Spotify...")]
             } else {
@@ -622,11 +623,9 @@ fn draw_overlay(frame: &mut Frame, area: Rect, ui: &UiState, overlay: &Overlay) 
 
     let mut list_state = ListState::default();
     let can_select = match overlay {
-        Overlay::DevicePicker { .. } => !ui.core.devices.is_empty() || !ui.core.devices_loading,
-        Overlay::PlaylistPhasePicker { .. } => true,
-        Overlay::PlaylistPicker { .. } => {
-            !ui.core.playlists.is_empty() || !ui.core.playlists_loading
-        }
+        Overlay::Device { .. } => !ui.core.devices.is_empty() || !ui.core.devices_loading,
+        Overlay::PlaylistPhase { .. } => true,
+        Overlay::Playlist { .. } => !ui.core.playlists.is_empty() || !ui.core.playlists_loading,
     };
     if can_select {
         list_state.select(Some(selected));
