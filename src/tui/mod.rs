@@ -16,6 +16,7 @@ use tokio::sync::broadcast;
 use crate::{
     core::CoreHandle,
     events::{CoreCommand, CoreEvent, CoreState, Phase, PlaylistInfo, TimerStatus},
+    updater::{UpdateState, UpdaterHandle},
 };
 
 #[derive(Clone)]
@@ -28,26 +29,36 @@ enum Overlay {
 #[derive(Default)]
 struct UiState {
     core: CoreState,
+    update: UpdateState,
     overlay: Option<Overlay>,
     notification: Option<(String, Instant)>,
     error_popup: Option<String>,
 }
 
 /// Inicia a TUI. Toda comunicação com a aplicação acontece pelo CoreHandle.
-pub async fn run(core: CoreHandle) -> io::Result<()> {
+pub async fn run(core: CoreHandle, updater: UpdaterHandle) -> io::Result<()> {
     let mut terminal = ratatui::init();
-    let result = run_loop(&mut terminal, core).await;
+    let result = run_loop(&mut terminal, core, updater).await;
     ratatui::restore();
     result
 }
 
-async fn run_loop(terminal: &mut ratatui::DefaultTerminal, core: CoreHandle) -> io::Result<()> {
+async fn run_loop(
+    terminal: &mut ratatui::DefaultTerminal,
+    core: CoreHandle,
+    updater: UpdaterHandle,
+) -> io::Result<()> {
     let mut state_rx = core.subscribe_state();
     let mut event_rx = core.subscribe_events();
+    let mut update_rx = updater.subscribe();
+
     let mut ui = UiState {
         core: state_rx.borrow().clone(),
+        update: update_rx.borrow().clone(),
         ..UiState::default()
     };
+
+    let mut updates_open = true;
 
     let mut redraw = tokio::time::interval(Duration::from_millis(30));
     redraw.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -77,8 +88,16 @@ async fn run_loop(terminal: &mut ratatui::DefaultTerminal, core: CoreHandle) -> 
                 }
             }
 
+            changed = update_rx.changed(), if updates_open => {
+                if changed.is_err() {
+                    updates_open = false;
+                } else {
+                    ui.update = update_rx.borrow_and_update().clone();
+                }
+            }
+
             _ = redraw.tick() => {
-                if handle_terminal_events(&core, &mut ui)? {
+                if handle_terminal_events(&core, &updater, &mut ui)? {
                     break;
                 }
             }
@@ -90,7 +109,11 @@ async fn run_loop(terminal: &mut ratatui::DefaultTerminal, core: CoreHandle) -> 
     Ok(())
 }
 
-fn handle_terminal_events(core: &CoreHandle, ui: &mut UiState) -> io::Result<bool> {
+fn handle_terminal_events(
+    core: &CoreHandle,
+    updater: &UpdaterHandle,
+    ui: &mut UiState,
+) -> io::Result<bool> {
     while event::poll(Duration::ZERO)? {
         let Event::Key(key) = event::read()? else {
             continue;
@@ -113,6 +136,15 @@ fn handle_terminal_events(core: &CoreHandle, ui: &mut UiState) -> io::Result<boo
 
         match key.code {
             KeyCode::Esc => ui.error_popup = None,
+
+            KeyCode::Char('u') | KeyCode::Char('U') if ui.update.can_install() => {
+                updater.request_install();
+            }
+
+            KeyCode::Char('x') | KeyCode::Char('X') if ui.update.can_dismiss() => {
+                updater.dismiss();
+            }
+
             KeyCode::Char('p') | KeyCode::Char('P') => {
                 let command = match ui.core.timer.status {
                     TimerStatus::Idle => CoreCommand::StartTimer,
@@ -367,7 +399,9 @@ fn handle_core_event(event: CoreEvent, ui: &mut UiState) {
 fn draw(frame: &mut Frame, ui: &UiState) {
     let area = frame.area();
     let now_playing_height = if ui.core.now_playing.is_some() { 3 } else { 0 };
+
     let chunks = Layout::vertical([
+        Constraint::Length(ui.update.banner_height()),
         Constraint::Length(3),
         Constraint::Min(5),
         Constraint::Length(4),
@@ -376,15 +410,19 @@ fn draw(frame: &mut Frame, ui: &UiState) {
     ])
     .split(area);
 
-    draw_phase(frame, chunks[0], ui);
-    draw_timer(frame, chunks[1], ui);
-    draw_configuration(frame, chunks[2], ui);
-
-    if let Some(now_playing) = &ui.core.now_playing {
-        draw_now_playing(frame, chunks[3], now_playing);
+    if ui.update.banner_height() > 0 {
+        draw_update_banner(frame, chunks[0], ui);
     }
 
-    draw_footer(frame, chunks[4], ui);
+    draw_phase(frame, chunks[1], ui);
+    draw_timer(frame, chunks[2], ui);
+    draw_configuration(frame, chunks[3], ui);
+
+    if let Some(now_playing) = &ui.core.now_playing {
+        draw_now_playing(frame, chunks[4], now_playing);
+    }
+
+    draw_footer(frame, chunks[5], ui);
 
     if let Some(overlay) = &ui.overlay {
         draw_overlay(frame, area, ui, overlay);
@@ -473,6 +511,39 @@ fn draw_configuration(frame: &mut Frame, area: Rect, ui: &UiState) {
     frame.render_widget(paragraph, area);
 }
 
+fn draw_update_banner(frame: &mut Frame, area: Rect, ui: &UiState) {
+    let (message, color) = match &ui.update {
+        UpdateState::Hidden => return,
+
+        UpdateState::Available => (
+            "Atualização disponível — [u] instalar  [x] dispensar".to_string(),
+            Color::Yellow,
+        ),
+
+        UpdateState::Installing => (
+            "Baixando e instalando atualização...".to_string(),
+            Color::Cyan,
+        ),
+
+        UpdateState::Installed => (
+            "Atualização instalada. Encerre e abra o Pomotify novamente.".to_string(),
+            Color::Green,
+        ),
+
+        UpdateState::Failed(error) => (
+            format!("Falha na atualização: {error} — [x] dispensar"),
+            Color::Red,
+        ),
+    };
+
+    let paragraph = Paragraph::new(message)
+        .alignment(Alignment::Center)
+        .style(Style::default().fg(color).add_modifier(Modifier::BOLD))
+        .wrap(ratatui::widgets::Wrap { trim: true });
+
+    frame.render_widget(paragraph, area);
+}
+
 fn playlist_name(ui: &UiState, phase: Phase) -> String {
     match ui.core.phase_playlists.get(phase) {
         Some(uri) => ui
@@ -480,8 +551,10 @@ fn playlist_name(ui: &UiState, phase: Phase) -> String {
             .playlists
             .iter()
             .find(|playlist| playlist.uri == uri)
-            .map(|playlist| playlist.name.clone())
-            .unwrap_or_else(|| "Playlist indisponível".into()),
+            .map_or_else(
+                || "Playlist indisponível".into(),
+                |playlist| playlist.name.clone(),
+            ),
         None => "—".into(),
     }
 }

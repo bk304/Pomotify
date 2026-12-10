@@ -3,11 +3,13 @@ use trata::trata;
 mod core;
 mod events;
 mod tui;
+mod updater;
 
 use std::io;
 
 use crate::core::{Core, CoreConfig};
 use crate::events::CoreCommand;
+use crate::updater::UpdaterHandle;
 
 #[tokio::main]
 async fn main() -> io::Result<()> {
@@ -31,11 +33,13 @@ async fn main() -> io::Result<()> {
     // pois o fluxo PKCE do rspotify lê o redirect URI da entrada padrão.
     let core = Core::start(config).await.map_err(io::Error::other)?;
 
+    let updater = UpdaterHandle::start();
+
     core.send(CoreCommand::StartTimer)
         .await
         .map_err(|error| io::Error::new(io::ErrorKind::BrokenPipe, error))?;
 
-    let result = tui::run(core.clone()).await;
+    let result = tui::run(core.clone(), updater).await;
 
     // O ciclo de vida do core pertence à aplicação, não à interface.
     // Também executa quando a TUI retorna por erro de I/O.
