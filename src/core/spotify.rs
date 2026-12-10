@@ -1,3 +1,4 @@
+use std::env;
 use std::time::Duration;
 
 use rspotify::{
@@ -12,6 +13,9 @@ use tokio::sync::{mpsc, oneshot};
 use crate::events::{CoreOperation, DeviceInfo, NowPlaying, PlaylistInfo};
 
 use super::CoreUpdate;
+
+const CLIENT_ID: &str = "da18775e05fa4acc80388fb434fcc51f";
+const REDIRECT_URI: &str = "http://127.0.0.1:8888/callback";
 
 pub(super) enum Command {
     PausePlayback {
@@ -43,16 +47,30 @@ pub(super) struct SpotifyService {
 
 impl SpotifyService {
     pub(super) async fn connect(default_device_id: Option<String>) -> Result<Self, String> {
-        let credentials = Credentials::from_env()
-            .ok_or_else(|| "RSPOTIFY_CLIENT_ID não foi definido no ambiente".to_string())?;
+        // Credentials::from_env também carrega o .env quando a feature
+        // env-file do rspotify está habilitada.
+        let client_id = Credentials::from_env()
+            .map(|credentials| credentials.id)
+            .filter(|id| !id.trim().is_empty())
+            .unwrap_or_else(|| CLIENT_ID.to_owned());
 
-        let oauth = OAuth::from_env(scopes!(
-            "user-read-playback-state",
-            "user-modify-playback-state",
-            "playlist-read-private",
-            "playlist-read-collaborative"
-        ))
-        .ok_or_else(|| "RSPOTIFY_REDIRECT_URI não foi definido no ambiente".to_string())?;
+        let redirect_uri = env::var("RSPOTIFY_REDIRECT_URI")
+            .ok()
+            .filter(|uri| !uri.trim().is_empty())
+            .unwrap_or_else(|| REDIRECT_URI.to_owned());
+
+        let credentials = Credentials::new_pkce(&client_id);
+
+        let oauth = OAuth {
+            redirect_uri,
+            scopes: scopes!(
+                "user-read-playback-state",
+                "user-modify-playback-state",
+                "playlist-read-private",
+                "playlist-read-collaborative"
+            ),
+            ..Default::default()
+        };
 
         let config = rspotify::Config {
             token_cached: true,
