@@ -17,6 +17,7 @@ axoupdater = { version = "0.10.3", features = ["github_releases"] }
 crossterm = "0.29.0"
 directories = "6.0.0"
 env_logger = "0.11.12"
+keyring = { version = "4.2.0", default-features = false, features = ["v1", "windows-native-keyring-store", "zbus-secret-service-keyring-store"] }
 ratatui = "0.30.2"
 rspotify = { version = "0.16.1", features = ["cli", "env-file"] }
 serde = { version = "1.0.230", features = ["derive"] }

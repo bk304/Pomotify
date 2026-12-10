@@ -1,5 +1,4 @@
-use std::env;
-use std::time::Duration;
+use std::{env, sync::Arc, time::Duration};
 
 use rspotify::{
     AuthCodePkceSpotify, Credentials, OAuth,
@@ -9,6 +8,8 @@ use rspotify::{
 };
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::{mpsc, oneshot};
+
+mod token_store;
 
 use crate::events::{CoreOperation, DeviceInfo, NowPlaying, PlaylistInfo};
 
@@ -47,8 +48,8 @@ pub(super) struct SpotifyService {
 
 impl SpotifyService {
     pub(super) async fn connect(default_device_id: Option<String>) -> Result<Self, String> {
-        // Credentials::from_env também carrega o .env quando a feature
-        // env-file do rspotify está habilitada.
+        // O from_env() também carrega o .env quando a feature env-file
+        // do rspotify está habilitada.
         let client_id = Credentials::from_env()
             .map(|credentials| credentials.id)
             .filter(|id| !id.trim().is_empty())
@@ -72,20 +73,45 @@ impl SpotifyService {
             ..Default::default()
         };
 
+        let token_store = token_store::TokenStore::new(&client_id);
+
+        // A API do Keyring é síncrona; evite fazer essa leitura
+        // diretamente dentro de uma thread do runtime Tokio.
+        let store_for_load = token_store.clone();
+
+        let cached_token = tokio::task::spawn_blocking(move || store_for_load.load())
+            .await
+            .map_err(|error| format!("Falha ao consultar o Keyring: {error}"))??;
+
         let config = rspotify::Config {
-            token_cached: true,
+            // Desativa o cache JSON padrão do rspotify.
+            token_cached: false,
+
+            // Persiste tokens obtidos no login e durante refresh.
+            token_callback_fn: Arc::new(Some(token_store.callback())),
+
             ..Default::default()
         };
 
-        let mut client = AuthCodePkceSpotify::with_config(credentials, oauth, config);
-        let authorize_url = client
-            .get_authorize_url(None)
-            .map_err(|error| format!("Não foi possível gerar a URL de autorização: {error}"))?;
+        let client = if let Some(token) = cached_token {
+            // Reutiliza o token existente. O rspotify mantém as
+            // credenciais e o OAuth para poder renovar o token.
+            AuthCodePkceSpotify::from_token_with_config(token, credentials, oauth, config)
+        } else {
+            // Primeiro acesso: executa o fluxo PKCE normalmente.
+            let mut client = AuthCodePkceSpotify::with_config(credentials, oauth, config);
 
-        client
-            .prompt_for_token(&authorize_url)
-            .await
-            .map_err(|error| format!("Falha na autenticação do Spotify: {error}"))?;
+            let authorize_url = client
+                .get_authorize_url(None)
+                .map_err(|error| format!("Não foi possível gerar a URL de autorização: {error}"))?;
+
+            client
+                .prompt_for_token(&authorize_url)
+                .await
+                .map_err(|error| format!("Falha na autenticação ou ao salvar o token: {error}"))?;
+
+            client
+        };
 
         Ok(Self {
             client,
