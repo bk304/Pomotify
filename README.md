@@ -1,34 +1,37 @@
-## Configuração do Spotify
+# Pomotify
 
-Crie um aplicativo no Spotify Developer Dashboard e cadastre um Redirect URI.
-O valor precisa ser idêntico ao configurado em `RSPOTIFY_REDIRECT_URI`.
+Pomotify is a Spotify-integrated Pomodoro timer that helps you manage focused work sessions and breaks while automatically controlling music playback based on the current phase.
 
-Exemplo de `.env` na raiz do projeto:
+## Spotify Configuration
+
+Create an application in the [Spotify Developer Dashboard](https://developer.spotify.com/dashboard) and register a Redirect URI.
+
+The default Redirect URI is `http://127.0.0.1:8888/callback`. If you want to use a different value, configure it in a `.env` file at the project root:
 
 ```dotenv
-RSPOTIFY_CLIENT_ID=seu_client_id
+RSPOTIFY_CLIENT_ID=your_client_id
 RSPOTIFY_REDIRECT_URI=http://127.0.0.1:8888/callback
 ```
 
-O exemplo usa PKCE (`AuthCodePkceSpotify`), portanto não exige armazenar um
-client secret.
+Values defined in `.env` take priority over the defaults built into the application, so you only need to specify the variables you want to override.
 
-Na primeira execução, o rspotify abre o fluxo de autorização e lê o Redirect
-URI retornado pela autenticação através da entrada padrão.
+Pomotify uses the PKCE authorization flow (`AuthCodePkceSpotify`), so no client secret is required.
 
-## Controles da TUI
+On first launch, the application opens the Spotify authorization flow. Follow the instructions in the terminal to complete authentication.
 
-- `p`: iniciar, pausar ou retomar o timer.
-- `s`: pular para a próxima fase.
-- `r`: reiniciar o timer.
-- `d`: abrir o seletor de dispositivos; a seleção define o dispositivo padrão
-  usado pelas operações de playback.
-- `l`: escolher uma fase (Trabalho, Pausa Curta ou Pausa Longa) e associar uma
-  playlist àquela fase.
-- Nos seletores: `↑`/`↓` ou `k`/`j` navegam, `Enter` confirma, `Esc` volta e
-  `r` atualiza os dados do Spotify.
-- A primeira opção do seletor de playlists é `Nenhuma playlist`, que remove a
-  associação daquela fase.
-- A mesma playlist pode ser associada a quantas fases forem necessárias.
-- `Esc`: fechar o popup de erro quando nenhum seletor estiver aberto.
-- `q`  ou `Ctrl+C`: sair.
+## TUI Controls
+
+- `p`: start, pause, or resume the timer.
+- `s`: skip to the next phase.
+- `r`: restart the timer.
+- `d`: open the device selector. The selected device becomes the default for playback operations.
+- `l`: choose a phase (Work, Short Break, or Long Break) and assign a playlist to it.
+- In selectors:
+  - `↑` / `↓` or `k` / `j`: navigate.
+  - `Enter`: confirm.
+  - `Esc`: go back.
+  - `r`: refresh Spotify data.
+- The first option in the playlist selector is `No playlist`, which removes the playlist assigned to that phase.
+- The same playlist can be assigned to multiple phases.
+- `Esc`: close an error popup when no selector is open.
+- `q` or `Ctrl+C`: quit.
