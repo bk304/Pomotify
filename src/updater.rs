@@ -1,4 +1,3 @@
-
 use axoupdater::{AxoUpdater, AxoupdateError};
 use tokio::sync::{mpsc, watch};
 
@@ -127,4 +126,3 @@ async fn run_update_monitor(
         }
     }
 }
-
