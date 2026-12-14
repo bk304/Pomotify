@@ -5,7 +5,7 @@ use trata::trata;
 
 use crate::events::{
     CoreCommand, CoreEvent, CoreOperation, CoreState, DeviceInfo, NowPlaying, Phase, PlaylistInfo,
-    TimerState,
+    TimerDurations, TimerState,
 };
 
 mod automation;
@@ -32,7 +32,7 @@ impl Default for CoreConfig {
                 long_break_length_minutes: 15,
                 has_long_break: true,
                 timer_mode_will_rollover: false,
-                work_sessions_before_long_break: 4,
+                work_sessions_before_long_break: 2,
             },
             spotify_poll_interval: Duration::from_secs(2),
         }
@@ -78,9 +78,16 @@ impl Core {
     /// consulta de dispositivos/playlists.
     pub async fn start(config: CoreConfig) -> Result<CoreHandle, String> {
         let settings = settings::SettingsStore::load();
+        let timer_durations = settings.timer_durations();
+        let mut timer_config = config.timer;
+        timer_config.work_length_minutes = timer_durations.work_minutes;
+        timer_config.short_break_length_minutes = timer_durations.short_break_minutes;
+        timer_config.long_break_length_minutes = timer_durations.long_break_minutes;
+
         let initial_state = CoreState {
             default_device_id: settings.default_device_id(),
             phase_playlists: settings.phase_playlists(),
+            timer_durations,
             ..CoreState::default()
         };
 
@@ -99,7 +106,7 @@ impl Core {
         let (spotify_command_tx, spotify_command_rx) = mpsc::channel(SERVICE_CHANNEL_CAPACITY);
 
         tokio::spawn(timer::run(
-            config.timer,
+            timer_config,
             timer_command_rx,
             update_tx.clone(),
         ));
@@ -352,6 +359,46 @@ async fn handle_command(
                 pending_timer_commands,
             )
             .await;
+        }
+        CoreCommand::SetTimerDurations { durations } => {
+            if !durations.is_valid() {
+                publish_error(
+                    event_tx,
+                    CoreOperation::Timer,
+                    format!(
+                        "Os tempos devem estar entre {} e {} minutos",
+                        TimerDurations::MIN_MINUTES,
+                        TimerDurations::MAX_MINUTES
+                    ),
+                );
+                return;
+            }
+
+            let changed = settings.set_timer_durations(durations);
+            if changed {
+                if let Err(error) = settings.save() {
+                    publish_error(
+                        event_tx,
+                        CoreOperation::Timer,
+                        format!("Não foi possível salvar os tempos do timer: {error}"),
+                    );
+                }
+
+                state.timer_durations = settings.timer_durations();
+                state_tx.send_replace(state.clone());
+
+                if timer_tx
+                    .send(timer::Command::Configure { durations })
+                    .await
+                    .is_err()
+                {
+                    publish_error(
+                        event_tx,
+                        CoreOperation::Timer,
+                        "O serviço de timer foi encerrado".into(),
+                    );
+                }
+            }
         }
         CoreCommand::PausePlayback { device_id } => {
             if spotify_tx

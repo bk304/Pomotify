@@ -1,5 +1,3 @@
-use trata::trata;
-
 mod core;
 mod events;
 mod tui;
@@ -21,19 +19,9 @@ async fn main() -> io::Result<()> {
     let _args = Args::parse();
     env_logger::init();
 
-    // Mantém os tempos curtos do main.rs original para facilitar os testes.
-    // Altere para 25/5/15 quando quiser usar a configuração Pomodoro usual.
-    let config = CoreConfig {
-        timer: trata::Config {
-            work_length_minutes: 1,
-            short_break_length_minutes: 1,
-            long_break_length_minutes: 1,
-            has_long_break: true,
-            timer_mode_will_rollover: false,
-            work_sessions_before_long_break: 2,
-        },
-        ..CoreConfig::default()
-    };
+    // Os tempos padrão são 25/5/15. Preferências salvas substituem esses
+    // valores ao iniciar o Core.
+    let config = CoreConfig::default();
 
     // A autenticação do Spotify ocorre antes de a TUI assumir o terminal,
     // pois o fluxo PKCE do rspotify lê o redirect URI da entrada padrão.

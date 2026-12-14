@@ -20,6 +20,41 @@ impl Phase {
     }
 }
 
+/// Durações configuráveis das três fases do Pomodoro, em minutos.
+/// O intervalo aceito pela interface é de 1 a 180 minutos.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TimerDurations {
+    pub work_minutes: u8,
+    pub short_break_minutes: u8,
+    pub long_break_minutes: u8,
+}
+
+impl TimerDurations {
+    pub const MIN_MINUTES: u8 = 1;
+    pub const MAX_MINUTES: u8 = 180;
+
+    pub fn is_valid(self) -> bool {
+        [
+            self.work_minutes,
+            self.short_break_minutes,
+            self.long_break_minutes,
+        ]
+        .into_iter()
+        .all(|minutes| (Self::MIN_MINUTES..=Self::MAX_MINUTES).contains(&minutes))
+    }
+}
+
+impl Default for TimerDurations {
+    fn default() -> Self {
+        Self {
+            work_minutes: 25,
+            short_break_minutes: 5,
+            long_break_minutes: 15,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TimerStatus {
     /// O timer ainda não foi iniciado ou foi reiniciado.
@@ -98,6 +133,7 @@ impl PhasePlaylists {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CoreState {
     pub timer: TimerState,
+    pub timer_durations: TimerDurations,
     pub now_playing: Option<NowPlaying>,
     pub devices: Vec<DeviceInfo>,
     pub devices_loading: bool,
@@ -116,6 +152,9 @@ pub enum CoreCommand {
     ResumeTimer,
     SkipPhase,
     ResetTimer,
+    SetTimerDurations {
+        durations: TimerDurations,
+    },
 
     // Spotify playback
     #[allow(dead_code)]

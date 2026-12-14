@@ -6,7 +6,7 @@ use std::time::Duration;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::events::{CoreEvent, Phase, TimerState, TimerStatus};
+use crate::events::{CoreEvent, Phase, TimerDurations, TimerState, TimerStatus};
 
 use super::CoreUpdate;
 
@@ -16,6 +16,7 @@ pub(super) enum Command {
     Resume,
     SkipPhase,
     Reset,
+    Configure { durations: TimerDurations },
     Shutdown { reply: oneshot::Sender<()> },
 }
 
@@ -80,7 +81,7 @@ fn initial_state(config: &trata::Config) -> TimerState {
 }
 
 pub(super) async fn run(
-    config: trata::Config,
+    mut config: trata::Config,
     mut command_rx: mpsc::Receiver<Command>,
     update_tx: mpsc::UnboundedSender<CoreUpdate>,
 ) {
@@ -154,6 +155,21 @@ pub(super) async fn run(
                         let _ = update_tx.send(CoreUpdate::TimerState(state.clone()));
                         // Reset sempre pausa o playback, mesmo quando o timer
                         // já estava em Idle e não houve mudança de status.
+                        let _ = update_tx.send(CoreUpdate::ResetPlayback);
+                    }
+                    Command::Configure { durations } => {
+                        // Descarta callbacks pendentes do timer anterior antes
+                        // de substituir sua configuração. A mudança de tempos
+                        // reinicia a sessão atual em Trabalho/Idle.
+                        while callback_rx.try_recv().is_ok() {}
+                        config.work_length_minutes = durations.work_minutes;
+                        config.short_break_length_minutes =
+                            durations.short_break_minutes;
+                        config.long_break_length_minutes =
+                            durations.long_break_minutes;
+                        timer = make_timer(&config);
+                        state = initial_state(&config);
+                        let _ = update_tx.send(CoreUpdate::TimerState(state.clone()));
                         let _ = update_tx.send(CoreUpdate::ResetPlayback);
                     }
                     Command::Shutdown { reply } => {

@@ -15,15 +15,26 @@ use tokio::sync::broadcast;
 
 use crate::{
     core::CoreHandle,
-    events::{CoreCommand, CoreEvent, CoreState, Phase, PlaylistInfo, TimerStatus},
+    events::{CoreCommand, CoreEvent, CoreState, Phase, PlaylistInfo, TimerDurations, TimerStatus},
     updater::{UpdateState, UpdaterHandle},
 };
 
 #[derive(Clone)]
 enum Overlay {
-    Device { selected: usize },
-    PlaylistPhase { selected: usize },
-    Playlist { phase: Phase, selected: usize },
+    Device {
+        selected: usize,
+    },
+    PlaylistPhase {
+        selected: usize,
+    },
+    Playlist {
+        phase: Phase,
+        selected: usize,
+    },
+    TimerSettings {
+        selected: usize,
+        durations: TimerDurations,
+    },
 }
 
 #[derive(Default)]
@@ -123,7 +134,7 @@ fn handle_terminal_events(
             continue;
         }
 
-        if matches!(key.code, KeyCode::Char('q') | KeyCode::Char('Q'))
+        if matches!(key.code, KeyCode::Char('q' | 'Q'))
             || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
         {
             return Ok(true);
@@ -137,15 +148,15 @@ fn handle_terminal_events(
         match key.code {
             KeyCode::Esc => ui.error_popup = None,
 
-            KeyCode::Char('u') | KeyCode::Char('U') if ui.update.can_install() => {
+            KeyCode::Char('u' | 'U') if ui.update.can_install() => {
                 updater.request_install();
             }
 
-            KeyCode::Char('x') | KeyCode::Char('X') if ui.update.can_dismiss() => {
+            KeyCode::Char('x' | 'X') if ui.update.can_dismiss() => {
                 updater.dismiss();
             }
 
-            KeyCode::Char('p') | KeyCode::Char('P') => {
+            KeyCode::Char('p' | 'P') => {
                 let command = match ui.core.timer.status {
                     TimerStatus::Idle => CoreCommand::StartTimer,
                     TimerStatus::Running => CoreCommand::PauseTimer,
@@ -153,14 +164,15 @@ fn handle_terminal_events(
                 };
                 send_command(core, command, ui);
             }
-            KeyCode::Char('s') | KeyCode::Char('S') => {
+            KeyCode::Char('s' | 'S') => {
                 send_command(core, CoreCommand::SkipPhase, ui);
             }
-            KeyCode::Char('r') | KeyCode::Char('R') => {
+            KeyCode::Char('r' | 'R') => {
                 send_command(core, CoreCommand::ResetTimer, ui);
             }
-            KeyCode::Char('d') | KeyCode::Char('D') => open_device_picker(core, ui),
-            KeyCode::Char('l') | KeyCode::Char('L') => open_playlist_phase_picker(core, ui),
+            KeyCode::Char('d' | 'D') => open_device_picker(core, ui),
+            KeyCode::Char('l' | 'L') => open_playlist_phase_picker(core, ui),
+            KeyCode::Char('t' | 'T') => open_timer_settings(ui),
             _ => {}
         }
     }
@@ -174,13 +186,13 @@ fn handle_overlay_key(core: &CoreHandle, ui: &mut UiState, key: KeyCode) {
             ui.overlay = None;
             return;
         }
-        KeyCode::Char('r') | KeyCode::Char('R') => {
+        KeyCode::Char('r' | 'R') => {
             let command = match ui.overlay.as_ref() {
                 Some(Overlay::Device { .. }) => Some(CoreCommand::RefreshDevices),
-                Some(Overlay::PlaylistPhase { .. }) | Some(Overlay::Playlist { .. }) => {
+                Some(Overlay::PlaylistPhase { .. } | Overlay::Playlist { .. }) => {
                     Some(CoreCommand::RefreshPlaylists)
                 }
-                None => None,
+                Some(Overlay::TimerSettings { .. }) | None => None,
             };
             if let Some(command) = command {
                 send_command(core, command, ui);
@@ -198,6 +210,29 @@ fn handle_overlay_key(core: &CoreHandle, ui: &mut UiState, key: KeyCode) {
         return;
     };
 
+    if let Overlay::TimerSettings {
+        selected,
+        durations,
+    } = overlay
+    {
+        let adjustment = match key {
+            KeyCode::Left => Some(-1),
+            KeyCode::Right => Some(1),
+            KeyCode::Char('-' | '_') => Some(-5),
+            KeyCode::Char('+' | '=') => Some(5),
+            _ => None,
+        };
+
+        if key == KeyCode::Char('r') {
+            *durations = TimerDurations::default();
+        }
+
+        if let Some(adjustment) = adjustment {
+            adjust_timer_duration(durations, *selected, adjustment);
+            return;
+        }
+    }
+
     let (selected, item_count) = match overlay {
         Overlay::Device { selected } => (
             *selected,
@@ -207,7 +242,9 @@ fn handle_overlay_key(core: &CoreHandle, ui: &mut UiState, key: KeyCode) {
                 ui.core.devices.len()
             },
         ),
-        Overlay::PlaylistPhase { selected } => (*selected, 3),
+        Overlay::PlaylistPhase { selected } | Overlay::TimerSettings { selected, .. } => {
+            (*selected, 3)
+        }
         Overlay::Playlist { selected, .. } => (
             *selected,
             if ui.core.playlists.is_empty() && ui.core.playlists_loading {
@@ -237,7 +274,8 @@ fn handle_overlay_key(core: &CoreHandle, ui: &mut UiState, key: KeyCode) {
     match overlay {
         Overlay::Device { selected }
         | Overlay::PlaylistPhase { selected }
-        | Overlay::Playlist { selected, .. } => *selected = next,
+        | Overlay::Playlist { selected, .. }
+        | Overlay::TimerSettings { selected, .. } => *selected = next,
     }
 }
 
@@ -255,6 +293,27 @@ fn open_device_picker(core: &CoreHandle, ui: &mut UiState) {
 fn open_playlist_phase_picker(core: &CoreHandle, ui: &mut UiState) {
     send_command(core, CoreCommand::RefreshPlaylists, ui);
     ui.overlay = Some(Overlay::PlaylistPhase { selected: 0 });
+}
+
+fn open_timer_settings(ui: &mut UiState) {
+    ui.overlay = Some(Overlay::TimerSettings {
+        selected: 0,
+        durations: ui.core.timer_durations,
+    });
+}
+
+fn adjust_timer_duration(durations: &mut TimerDurations, selected: usize, delta: i16) {
+    let value = match selected {
+        1 => &mut durations.short_break_minutes,
+        2 => &mut durations.long_break_minutes,
+        _ => &mut durations.work_minutes,
+    };
+
+    *value = u8::try_from((i32::from(*value) + i32::from(delta)).clamp(
+        i32::from(TimerDurations::MIN_MINUTES),
+        i32::from(TimerDurations::MAX_MINUTES),
+    ))
+    .expect("clamped value must fit in u8");
 }
 
 fn confirm_overlay(core: &CoreHandle, ui: &mut UiState) {
@@ -285,8 +344,7 @@ fn confirm_overlay(core: &CoreHandle, ui: &mut UiState) {
                         .iter()
                         .position(|playlist| playlist.uri == uri)
                 })
-                .map(|index| index + 1)
-                .unwrap_or(0);
+                .map_or(0, |index| index + 1);
 
             send_command(core, CoreCommand::RefreshPlaylists, ui);
             ui.overlay = Some(Overlay::Playlist {
@@ -332,6 +390,17 @@ fn confirm_overlay(core: &CoreHandle, ui: &mut UiState) {
                 ui.overlay = None;
             }
         }
+        Some(Overlay::TimerSettings { durations, .. }) => {
+            let changed = ui.core.timer_durations != durations;
+            send_command(core, CoreCommand::SetTimerDurations { durations }, ui);
+            let message = if changed {
+                "Tempos salvos; o timer será reiniciado"
+            } else {
+                "Os tempos não foram alterados"
+            };
+            ui.notification = Some((message.into(), Instant::now()));
+            ui.overlay = None;
+        }
         None => {}
     }
 }
@@ -359,6 +428,7 @@ fn normalize_overlay_selection(ui: &mut UiState) {
                 ui.core.playlists.len() + 1
             },
         ),
+        Overlay::TimerSettings { selected, .. } => (selected, 3),
     };
 
     if count == 0 {
@@ -404,7 +474,7 @@ fn draw(frame: &mut Frame, ui: &UiState) {
         Constraint::Length(ui.update.banner_height()),
         Constraint::Length(3),
         Constraint::Min(5),
-        Constraint::Length(4),
+        Constraint::Length(5),
         Constraint::Length(now_playing_height),
         Constraint::Length(3),
     ])
@@ -498,6 +568,15 @@ fn draw_configuration(frame: &mut Frame, area: Rect, ui: &UiState) {
                 "Trabalho: {work} | Curta: {short_break} | Longa: {long_break}"
             )),
         ]),
+        Line::from(vec![
+            Span::styled("Tempos: ", Style::default().add_modifier(Modifier::BOLD)),
+            Span::raw(format!(
+                "Trabalho: {} min | Curta: {} min | Longa: {} min",
+                ui.core.timer_durations.work_minutes,
+                ui.core.timer_durations.short_break_minutes,
+                ui.core.timer_durations.long_break_minutes,
+            )),
+        ]),
     ];
 
     let paragraph = Paragraph::new(lines)
@@ -582,7 +661,7 @@ fn draw_now_playing(frame: &mut Frame, area: Rect, now_playing: &crate::events::
 
 fn draw_footer(frame: &mut Frame, area: Rect, ui: &UiState) {
     let mut lines = vec![Line::from(Span::styled(
-        " [p] iniciar/pausar  [s] pular  [r] resetar  [d] dispositivo  [l] playlists  [q/Ctrl+C] sair ",
+        " [p] iniciar/pausar  [s] pular  [r] resetar  [d] dispositivo  [l] playlists  [t] tempos  [q] sair ",
         Style::default().fg(Color::Cyan),
     ))];
 
@@ -603,6 +682,15 @@ fn draw_footer(frame: &mut Frame, area: Rect, ui: &UiState) {
 }
 
 fn draw_overlay(frame: &mut Frame, area: Rect, ui: &UiState, overlay: &Overlay) {
+    if let Overlay::TimerSettings {
+        selected,
+        durations,
+    } = overlay
+    {
+        draw_timer_settings_overlay(frame, area, *selected, *durations);
+        return;
+    }
+
     let popup_area = centered_rect(70, 75, area);
     frame.render_widget(Clear, popup_area);
 
@@ -682,6 +770,7 @@ fn draw_overlay(frame: &mut Frame, area: Rect, ui: &UiState, overlay: &Overlay) 
                 *selected,
             )
         }
+        Overlay::TimerSettings { .. } => return,
     };
 
     let list = List::new(items)
@@ -699,12 +788,59 @@ fn draw_overlay(frame: &mut Frame, area: Rect, ui: &UiState, overlay: &Overlay) 
         Overlay::Device { .. } => !ui.core.devices.is_empty() || !ui.core.devices_loading,
         Overlay::PlaylistPhase { .. } => true,
         Overlay::Playlist { .. } => !ui.core.playlists.is_empty() || !ui.core.playlists_loading,
+        Overlay::TimerSettings { .. } => true,
     };
     if can_select {
         list_state.select(Some(selected));
     }
 
     frame.render_stateful_widget(list, popup_area, &mut list_state);
+}
+
+fn draw_timer_settings_overlay(
+    frame: &mut Frame,
+    area: Rect,
+    selected: usize,
+    durations: TimerDurations,
+) {
+    let popup_area = centered_rect(72, 55, area);
+    frame.render_widget(Clear, popup_area);
+
+    let chunks = Layout::vertical([Constraint::Min(4), Constraint::Length(3)]).split(popup_area);
+    let items = vec![
+        ListItem::new(format!("Trabalho       {} min", durations.work_minutes)),
+        ListItem::new(format!(
+            "Pausa curta    {} min",
+            durations.short_break_minutes
+        )),
+        ListItem::new(format!(
+            "Pausa longa    {} min",
+            durations.long_break_minutes
+        )),
+    ];
+    let list = List::new(items)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(" Tempos do timer (minutos) "),
+        )
+        .highlight_style(
+            Style::default()
+                .bg(Color::Blue)
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        )
+        .highlight_symbol("› ");
+    let mut list_state = ListState::default();
+    list_state.select(Some(selected));
+    frame.render_stateful_widget(list, chunks[0], &mut list_state);
+
+    let instructions = Paragraph::new(
+        "↑/↓: mover  ←/→: ±1 min  +/-: ±5 min  r: resetar  Enter: salvar  Esc: cancelar",
+    )
+    .alignment(Alignment::Center)
+    .block(Block::default().borders(Borders::ALL));
+    frame.render_widget(instructions, chunks[1]);
 }
 
 fn playlist_list_item(playlist: &PlaylistInfo) -> ListItem<'static> {

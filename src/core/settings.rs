@@ -6,7 +6,7 @@ use std::{
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 
-use crate::events::{Phase, PhasePlaylists, PlaylistInfo};
+use crate::events::{Phase, PhasePlaylists, PlaylistInfo, TimerDurations};
 
 const SETTINGS_FILE: &str = "settings.json";
 
@@ -17,6 +17,7 @@ const SETTINGS_FILE: &str = "settings.json";
 struct PersistedSettings {
     default_device_id: Option<String>,
     phase_playlists: PhasePlaylists,
+    timer_durations: TimerDurations,
 }
 
 /// Leitura e escrita das preferências locais do aplicativo.
@@ -33,11 +34,17 @@ impl SettingsStore {
     /// valores padrão, sem impedir a inicialização do aplicativo.
     pub(super) fn load() -> Self {
         let path = settings_path();
-        let settings = path
+        let mut settings = path
             .as_deref()
             .and_then(|path| fs::read_to_string(path).ok())
             .and_then(|contents| serde_json::from_str::<PersistedSettings>(&contents).ok())
             .unwrap_or_default();
+
+        // Protege o timer contra valores inválidos em arquivos editados ou
+        // gravados por versões antigas/incompatíveis do aplicativo.
+        if !settings.timer_durations.is_valid() {
+            settings.timer_durations = TimerDurations::default();
+        }
 
         Self { path, settings }
     }
@@ -50,12 +57,25 @@ impl SettingsStore {
         self.settings.phase_playlists.clone()
     }
 
+    pub(super) fn timer_durations(&self) -> TimerDurations {
+        self.settings.timer_durations
+    }
+
     pub(super) fn set_default_device(&mut self, id: Option<String>) -> bool {
         if self.settings.default_device_id == id {
             return false;
         }
 
         self.settings.default_device_id = id;
+        true
+    }
+
+    pub(super) fn set_timer_durations(&mut self, durations: TimerDurations) -> bool {
+        if self.settings.timer_durations == durations {
+            return false;
+        }
+
+        self.settings.timer_durations = durations;
         true
     }
 
