@@ -26,6 +26,9 @@ serde_json = "1.0.157"
 tokio = { version = "1.54.1", default-features = false, features = ["macros", "rt-multi-thread", "sync", "time"] }
 trata = "0.1.0"
 
+[patch.crates-io]
+rspotify = { git = "https://github.com/bk304/rspotify", rev = "cbb82826594e9fbe6e4d9b0620e5dd454a7f7f45" }
+
 # The profile that 'dist' will build with
 [profile.dist]
 inherits = "release"
