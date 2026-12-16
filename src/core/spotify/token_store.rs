@@ -37,6 +37,15 @@ impl TokenStore {
         Ok(Some(token))
     }
 
+    pub(super) fn clear(&self) -> Result<(), String> {
+        let entry = self.entry()?;
+
+        match entry.delete_credential() {
+            Ok(()) | Err(KeyringError::NoEntry) => Ok(()),
+            Err(error) => Err(format!("Falha ao remover o token do Keyring: {error}")),
+        }
+    }
+
     fn save(&self, token: &Token) -> Result<(), String> {
         let serialized = serde_json::to_string(token)
             .map_err(|error| format!("Falha ao serializar o token: {error}"))?;
